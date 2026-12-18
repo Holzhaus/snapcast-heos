@@ -1,0 +1,63 @@
+---
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
+    hooks:
+      - id: check-case-conflict
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-symlinks
+      - id: check-toml
+      - id: check-xml
+      - id: check-yaml
+      - id: destroyed-symlinks
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: fix-byte-order-marker
+      - id: forbid-new-submodules
+      - id: mixed-line-ending
+      - id: trailing-whitespace
+        exclude: .tsv$
+  - repo: https://github.com/codespell-project/codespell
+    rev: 57b21406f092110c18776e39b0bda50d37c945c8  # frozen: v2.4.3
+    hooks:
+      - id: codespell
+        args: [--ignore-words=.codespellignore]
+        exclude_types: [tsv, json]
+  - repo: https://github.com/rvben/rumdl-pre-commit
+    rev: 14c1b1b7aa21245e09a6dc92288a975e2c26071b  # frozen: v0.4.2
+    hooks:
+      - id: rumdl-fmt
+  - repo: https://github.com/owenlamont/ryl-pre-commit
+    rev: 60eaccd1b443ccc321b11acfb1ec44787d3ce72a  # frozen: v0.30.1
+    hooks:
+      - id: ryl-check
+        args: [--fix]
+      - id: ryl-format
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e  # frozen: v8.30.1
+    hooks:
+      - id: gitleaks
+  - repo: https://github.com/woodruffw/zizmor-pre-commit
+    rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8  # frozen: v1.33.1
+    hooks:
+      - id: zizmor
+        args: [--fix=safe]
+  - repo: https://github.com/doublify/pre-commit-rust
+    rev: eeee35a89e69d5772bdee97db1a6a898467b686e  # frozen: v1.0
+    hooks:
+      - id: fmt
+        args: [--all, --]
+      - id: clippy
+        args: [--locked, --workspace, --all-features, --all-targets, --, -D, warnings]
+  - repo: https://github.com/Holzhaus/sourceheaders
+    rev: 6356581a6cabada7f1dd6a5da699f8ab2d56998d  # frozen: v0.0.4
+    hooks:
+      - id: sourceheaders
+  - repo: https://github.com/jorisroovers/gitlint
+    rev: acc9d9de6369b76d22cb4167029d2035e8730b98  # frozen: v0.19.1
+    hooks:
+      - id: gitlint
+
+ci:
+  skip: [fmt, clippy]
