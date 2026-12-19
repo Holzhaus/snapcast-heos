@@ -15,6 +15,7 @@
 //! Snapcast client that feeds the received audio into the [`AudioStream`].
 
 use std::future::Future;
+use std::time::Duration;
 
 use snapcast_client::{AudioFrame, ClientCommand, ClientConfig, ClientEvent, SnapClient};
 use tokio::sync::mpsc;
@@ -22,6 +23,9 @@ use tokio::sync::mpsc;
 use crate::config::Config;
 use crate::stream::AudioStream;
 use crate::wav::Format;
+
+/// How long the client may take to stop before it is aborted.
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Events from the Snapcast side that the rest of the bridge reacts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +90,7 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let (mut client, mut client_events, mut frames) = SnapClient::new(config);
     let commands = client.command_sender();
-    let client_task = tokio::spawn(async move { client.run().await });
+    let mut client_task = tokio::spawn(async move { client.run().await });
     tokio::pin!(shutdown);
 
     let mut detector = StartDetector::default();
@@ -124,8 +128,17 @@ pub async fn run(
         }
     }
 
+    // The client only handles the stop command while it is connected, not while it waits to
+    // reconnect.
     let _ = commands.send(ClientCommand::Stop).await;
-    client_task.await?
+    match tokio::time::timeout(STOP_TIMEOUT, &mut client_task).await {
+        Ok(result) => result?,
+        Err(_) => {
+            tracing::debug!("Snapcast client did not stop, aborting it");
+            client_task.abort();
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -168,6 +181,25 @@ mod tests {
         assert!(detector.frame(FORMAT));
         detector.disconnected();
         assert!(detector.frame(FORMAT));
+    }
+
+    #[tokio::test]
+    async fn shutdown_while_reconnecting() {
+        // Nothing listens on port 1, so the client keeps reconnecting.
+        let config = ClientConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            ..ClientConfig::default()
+        };
+        let (events, _events_rx) = mpsc::channel(8);
+        let shutdown = tokio::time::sleep(Duration::from_millis(100));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run(config, AudioStream::new(), events, shutdown),
+        )
+        .await
+        .expect("client should stop")
+        .unwrap();
     }
 
     #[test]
