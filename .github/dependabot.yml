@@ -1,0 +1,32 @@
+---
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore(deps)
+    cooldown:
+      default-days: 7
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore(deps)
+    ignore:
+      # The Rust version must match rust-toolchain.toml, so it is updated in both places by hand.
+      # Digest updates of the pinned version still come through.
+      - dependency-name: docker.io/library/rust
+        update-types: [version-update:semver-major, version-update:semver-minor]
+    cooldown:
+      default-days: 7
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore(deps)
+    cooldown:
+      default-days: 7
