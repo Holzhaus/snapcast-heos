@@ -5,6 +5,9 @@
   semanticCommits: 'enabled',
   semanticCommitType: 'chore',
   semanticCommitScope: 'deps',
+  // Some registries report no release dates. Updates from them are proposed without waiting
+  // instead of being held back forever.
+  minimumReleaseAgeBehaviour: 'timestamp-optional',
   // Gives the ecosystem time to notice broken or malicious releases before they are proposed.
   minimumReleaseAge: '3 days',
   // Security fixes are merged as soon as CI passes.
