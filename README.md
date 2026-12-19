@@ -74,6 +74,21 @@ Here `192.168.1.50` is any HEOS device and `192.168.1.10` is the Docker host.
 The image has no shell, runs as user `65532` and needs no writable paths or capabilities, so the
 restrictions in the examples above are safe to keep.
 
+### Health checks
+
+The image reports its health to Docker through `snapcast-heos healthcheck`, which requests
+`/healthz` from the running bridge. For Kubernetes, point an HTTP probe at that endpoint:
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+```
+
+The endpoint shows that the bridge is running and serving. It does not report whether Snapcast or
+the HEOS player are reachable, because the bridge reconnects to them on its own.
+
 ## Configuration
 
 Every option can be set as an environment variable or as a command-line flag (see `--help`).
