@@ -14,12 +14,9 @@
 
 //! Bridge a Snapcast stream to a HEOS player.
 
-mod config;
-
 use clap::Parser;
+use snapcast_heos::config::Config;
 use tracing_subscriber::EnvFilter;
-
-use crate::config::Config;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
