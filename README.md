@@ -104,11 +104,14 @@ Every option can be set as an environment variable or as a command-line flag (se
 | `LISTEN_ADDRESS` | `--listen` | `0.0.0.0:8080` | Address of the HTTP stream server. |
 | `STREAM_URL` | `--stream-url` | derived | URL under which the HEOS player can reach the stream. Defaults to the local address used to reach the HEOS device. |
 | `SYNC_VOLUME` | `--sync-volume` | `false` | Apply the Snapcast volume and mute state to the HEOS player. |
+| `SYNC_VOLUME_MAX` | `--sync-volume-max` | `100` | HEOS volume in percent that a Snapcast volume of 100% is mapped to. Lower Snapcast volumes are scaled accordingly. |
 | `RUST_LOG` | | `info` | Log level, for example `debug` or `snapcast_heos=debug`. |
 
 > [!WARNING]
 > New Snapcast clients start at 100% volume. With `SYNC_VOLUME` enabled, the bridge sets the HEOS
-> player to that volume when playback starts. Lower the client's volume in Snapcast first.
+> player to that volume when playback starts. Set `SYNC_VOLUME_MAX` to a safe level, or lower the
+> client's volume in Snapcast first. With `SYNC_VOLUME_MAX=40`, for example, 100% in Snapcast sets
+> the HEOS player to 40% and 50% sets it to 20%.
 
 ## Building
 
