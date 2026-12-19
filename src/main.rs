@@ -18,6 +18,7 @@ use anyhow::Context;
 use clap::Parser;
 use snapcast_heos::bridge::Bridge;
 use snapcast_heos::config::Config;
+use snapcast_heos::health::{self, HealthCheck};
 use snapcast_heos::heos::HeosConnector;
 use snapcast_heos::snapcast;
 use snapcast_heos::stream::{self, AudioStream};
@@ -31,6 +32,13 @@ const EVENT_BUFFER: usize = 16;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Dispatched before parsing the options, which are required for the bridge but not for the
+    // health check, and which a container passes to both through the environment.
+    if std::env::args().nth(1).as_deref() == Some(health::SUBCOMMAND) {
+        let args = HealthCheck::parse_from(std::env::args().skip(1));
+        return health::check(args.listen).await;
+    }
+
     let config = Config::parse();
 
     tracing_subscriber::fmt()

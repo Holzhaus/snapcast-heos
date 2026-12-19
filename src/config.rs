@@ -22,11 +22,18 @@ use url::Url;
 /// Default Snapcast stream port.
 const DEFAULT_SNAPSERVER_PORT: u16 = 1704;
 
+/// Default address of the HTTP server.
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
+
 /// Bridge a Snapcast stream to a HEOS player.
 ///
 /// Every option can also be set through the environment variable shown in its help text.
 #[derive(Debug, Clone, Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    after_help = "Run `snapcast-heos healthcheck` to check whether a running bridge is healthy."
+)]
 pub struct Config {
     /// Hostname or IP address of the Snapcast server.
     #[arg(long, env = "SNAPSERVER_HOST")]
@@ -62,7 +69,7 @@ pub struct Config {
     pub heos_player: Option<String>,
 
     /// Address the HTTP audio stream server listens on.
-    #[arg(long, env = "LISTEN_ADDRESS", default_value = "0.0.0.0:8080")]
+    #[arg(long, env = "LISTEN_ADDRESS", default_value = DEFAULT_LISTEN)]
     pub listen: SocketAddr,
 
     /// URL under which the HEOS player can reach the audio stream.
