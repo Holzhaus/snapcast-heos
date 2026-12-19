@@ -7,6 +7,10 @@
   semanticCommitScope: 'deps',
   // Gives the ecosystem time to notice broken or malicious releases before they are proposed.
   minimumReleaseAge: '3 days',
+  // Security fixes are merged as soon as CI passes.
+  vulnerabilityAlerts: {
+    automerge: true,
+  },
   customManagers: [
     {
       customType: 'regex',
@@ -19,6 +23,11 @@
     },
   ],
   packageRules: [
+    {
+      description: 'Merge low-risk updates once CI passes',
+      matchUpdateTypes: ['pin', 'pinDigest', 'patch'],
+      automerge: true,
+    },
     {
       description: 'Update the Rust toolchain and the Rust build image together',
       matchDepNames: ['/^(docker\\.io/library/)?rust$/'],
