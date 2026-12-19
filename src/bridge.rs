@@ -109,7 +109,10 @@ impl<C: Connector> Bridge<C> {
                         if self.sync_volume && self.volume != Some((percent, muted)) {
                             self.volume = Some((percent, muted));
                             if self.playing.is_some() {
-                                self.apply_volume().await;
+                                tokio::select! {
+                                    () = self.apply_volume() => {}
+                                    () = &mut shutdown => break,
+                                }
                             }
                         }
                     }
@@ -117,7 +120,12 @@ impl<C: Connector> Bridge<C> {
                 },
                 () = &mut retry, if self.pending.is_some() => {
                     let Some(format) = self.pending else { continue };
-                    match self.start(format).await {
+                    // Starting can take a while if the HEOS device does not answer.
+                    let started = tokio::select! {
+                        started = self.start(format) => started,
+                        () = &mut shutdown => break,
+                    };
+                    match started {
                         Ok(()) => self.pending = None,
                         Err(err) => {
                             tracing::warn!(
@@ -445,5 +453,34 @@ mod tests {
                 "volume 40 muted=true"
             ]
         );
+    }
+
+    /// Connector to a device that never answers.
+    struct HangingConnector;
+
+    impl Connector for HangingConnector {
+        type Player = FakePlayer;
+
+        async fn connect(&self) -> anyhow::Result<FakePlayer> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_start() {
+        let bridge = Bridge::new(HangingConnector, AudioStream::new(), None, 8080);
+        let (tx, rx) = mpsc::channel(8);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(bridge.run(rx, async {
+            let _ = stopped.await;
+        }));
+
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("bridge should stop")
+            .unwrap();
     }
 }
