@@ -12,6 +12,27 @@
 //
 // SPDX-License-Identifier: GPL-3.0
 
-fn main() {
-    println!("Hello, world!");
+//! Bridge a Snapcast stream to a HEOS player.
+
+mod config;
+
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+
+use crate::config::Config;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let config = Config::parse();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::builder()
+                .with_default_directive(tracing::Level::INFO.into())
+                .from_env_lossy(),
+        )
+        .init();
+
+    tracing::info!(?config, "Starting");
+    Ok(())
 }
