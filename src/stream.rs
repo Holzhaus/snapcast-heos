@@ -28,6 +28,7 @@ use futures_util::stream;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tokio_util::sync::CancellationToken;
 
 use crate::wav::{self, Format};
 
@@ -48,6 +49,7 @@ struct Packet {
 #[derive(Debug, Clone)]
 pub struct AudioStream {
     tx: broadcast::Sender<Packet>,
+    closed: CancellationToken,
 }
 
 impl Default for AudioStream {
@@ -60,7 +62,10 @@ impl AudioStream {
     /// Create a stream without listeners.
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(BUFFER_PACKETS);
-        Self { tx }
+        Self {
+            tx,
+            closed: CancellationToken::new(),
+        }
     }
 
     /// Send interleaved samples to all listeners.
@@ -73,6 +78,14 @@ impl AudioStream {
         let data = Bytes::from(wav::encode_samples(samples));
         // Sending only fails if all listeners disconnected in the meantime.
         let _ = self.tx.send(Packet { format, data });
+    }
+
+    /// End the streams of all listeners, and of those that connect later.
+    ///
+    /// The streams never end on their own, so the HTTP server cannot shut down gracefully
+    /// without this.
+    pub fn close(&self) {
+        self.closed.cancel();
     }
 
     /// Number of connected listeners.
@@ -93,16 +106,23 @@ impl AudioStream {
     fn body(&self) -> Body {
         struct Listener {
             rx: broadcast::Receiver<Packet>,
+            closed: CancellationToken,
             format: Option<Format>,
         }
 
         let listener = Listener {
             rx: self.tx.subscribe(),
+            closed: self.closed.clone(),
             format: None,
         };
         let chunks = stream::unfold(listener, |mut listener| async move {
             loop {
-                let packet = match listener.rx.recv().await {
+                let received = tokio::select! {
+                    biased;
+                    () = listener.closed.cancelled() => return None,
+                    received = listener.rx.recv() => received,
+                };
+                let packet = match received {
                     Ok(packet) => packet,
                     Err(RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "Listener is too slow, dropping audio");
@@ -239,6 +259,18 @@ mod tests {
         assert!(text.contains("content-type: audio/wav"));
         let header = wav::header(FORMAT);
         assert!(received.windows(header.len()).any(|w| w == header));
+    }
+
+    #[tokio::test]
+    async fn close_ends_stream() {
+        let (audio, addr) = start().await;
+        let mut conn = connect(&audio, addr).await;
+
+        audio.push(FORMAT, &[0.25, 0.25]);
+        read_until(&mut conn, &wav::encode_samples(&[0.25, 0.25])).await;
+
+        audio.close();
+        read_until(&mut conn, b"0\r\n\r\n").await;
     }
 
     #[tokio::test]
