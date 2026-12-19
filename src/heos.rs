@@ -20,11 +20,12 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use heos::channel::{Channel, TcpChannel};
-use heos::command::browse::PlayUrl;
 use heos::command::player::{GetPlayers, SetMute, SetVolume};
 use heos::data::common::{MuteState, Volume};
 use heos::data::player::{PlayerId, PlayerInfo};
 use heos::{AdHoc, HeosConnection};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio_stream::StreamExt;
 use url::Url;
 
@@ -83,21 +84,20 @@ pub trait Connector: Send + Sync {
 /// A player of a HEOS system.
 pub struct HeosPlayer {
     connection: HeosConnection<AdHoc>,
-    device_ip: IpAddr,
+    device: SocketAddr,
     id: PlayerId,
 }
 
 impl Player for HeosPlayer {
     fn device_ip(&self) -> IpAddr {
-        self.device_ip
+        self.device.ip()
     }
 
     async fn play_url(&mut self, url: &Url) -> anyhow::Result<()> {
-        let command = PlayUrl {
-            player_id: self.id,
-            url: url.clone(),
-        };
-        timed("Failed to play stream", self.connection.command(command)).await
+        match tokio::time::timeout(COMMAND_TIMEOUT, play_stream(self.device, self.id, url)).await {
+            Ok(result) => result.context("Failed to play stream"),
+            Err(_) => bail!("Failed to play stream: no answer within {COMMAND_TIMEOUT:?}"),
+        }
     }
 
     async fn set_volume(&mut self, percent: u16, muted: bool) -> anyhow::Result<()> {
@@ -186,9 +186,44 @@ impl Connector for HeosConnector {
         Ok(HeosPlayer {
             id: player.player_id,
             connection,
-            device_ip,
+            device: SocketAddr::new(device_ip, self.port),
         })
     }
+}
+
+/// Play the stream at `url` on `player`, sending the command over its own connection to `device`.
+///
+/// HEOS devices take everything after `url=` as the URL, so it has to be the last parameter. The
+/// heos crate orders parameters randomly and appends a `SEQUENCE` parameter, which then became
+/// part of the URL that the player requested.
+async fn play_stream(device: SocketAddr, player: PlayerId, url: &Url) -> anyhow::Result<()> {
+    let mut conn = TcpStream::connect(device)
+        .await
+        .with_context(|| format!("Failed to connect to HEOS device at {device}"))?;
+    let (reader, mut writer) = conn.split();
+    let command = format!("heos://browse/play_stream?pid={player}&url={url}\r\n");
+    writer.write_all(command.as_bytes()).await?;
+
+    let mut lines = BufReader::new(reader).lines();
+    while let Some(line) = lines.next_line().await? {
+        let response: serde_json::Value =
+            serde_json::from_str(&line).with_context(|| format!("Invalid response: {line}"))?;
+        let heos = &response["heos"];
+        // Change events may arrive before the response.
+        if heos["command"] != "browse/play_stream" {
+            continue;
+        }
+        let message = heos["message"].as_str().unwrap_or_default();
+        // Some commands are acknowledged first and answered when they are done.
+        if message.contains("command under process") {
+            continue;
+        }
+        if heos["result"] == "success" {
+            return Ok(());
+        }
+        bail!("HEOS device refused to play the stream: {message}");
+    }
+    bail!("HEOS device closed the connection without answering")
 }
 
 /// Select the player matching `selector` (a name or a player ID).
@@ -324,6 +359,59 @@ mod tests {
             .err()
             .expect("connect should fail");
         assert!(err.to_string().contains("no answer"), "{err:#}");
+    }
+
+    /// Start a fake HEOS device that answers one command with `responses` and returns the
+    /// command it received.
+    async fn fake_device(
+        responses: &'static [&'static str],
+    ) -> (SocketAddr, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = conn.split();
+            let mut command = String::new();
+            BufReader::new(reader)
+                .read_line(&mut command)
+                .await
+                .unwrap();
+            for response in responses {
+                writer.write_all(response.as_bytes()).await.unwrap();
+                writer.write_all(b"\r\n").await.unwrap();
+            }
+            command
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn play_stream_puts_url_last() {
+        let (addr, device) = fake_device(&[
+            r#"{"heos": {"command": "event/players_changed", "message": ""}}"#,
+            r#"{"heos": {"command": "browse/play_stream", "result": "success", "message": "command under process&pid=42"}}"#,
+            r#"{"heos": {"command": "browse/play_stream", "result": "success", "message": "pid=42&url=x"}}"#,
+        ])
+        .await;
+        let url = Url::parse("http://192.0.2.1:8080/stream.wav").unwrap();
+        play_stream(addr, PlayerId::from(-42), &url).await.unwrap();
+        assert_eq!(
+            device.await.unwrap(),
+            "heos://browse/play_stream?pid=-42&url=http://192.0.2.1:8080/stream.wav\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn play_stream_reports_failure() {
+        let (addr, _device) = fake_device(&[
+            r#"{"heos": {"command": "browse/play_stream", "result": "fail", "message": "eid=2&text=ID Not Valid"}}"#,
+        ])
+        .await;
+        let url = Url::parse("http://192.0.2.1:8080/stream.wav").unwrap();
+        let err = play_stream(addr, PlayerId::from(1), &url)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ID Not Valid"), "{err:#}");
     }
 
     #[test]
