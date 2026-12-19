@@ -1,0 +1,351 @@
+// Copyright (c) 2026 Jan Holthuis <jan.holthuis@rub.de>
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the
+// GNU General Public License as published by the Free Software Foundation, version 3.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+// without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See
+// the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along with this program. If
+// not, see <https://www.gnu.org/licenses/>.
+//
+// SPDX-License-Identifier: GPL-3.0
+
+//! Starts playback on the HEOS player whenever Snapcast audio starts.
+
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use anyhow::Context;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use url::Url;
+
+use crate::heos::{self, Connector, Player};
+use crate::snapcast::Event;
+use crate::stream::{AudioStream, STREAM_PATH};
+use crate::wav::Format;
+
+/// Delay before the first retry of a failed playback start.
+const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Maximum delay between retries of a failed playback start.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// Connects Snapcast events to a HEOS player.
+pub struct Bridge<C: Connector> {
+    connector: C,
+    player: Option<C::Player>,
+    audio: AudioStream,
+    stream_url: Option<Url>,
+    listen_port: u16,
+    /// Format of the stream the player was last told to play.
+    playing: Option<Format>,
+    /// Format of the stream that still has to be started on the player.
+    pending: Option<Format>,
+    retry_delay: Duration,
+}
+
+impl<C: Connector> Bridge<C> {
+    /// Create a bridge.
+    ///
+    /// The player plays `stream_url` if set. Otherwise the URL is derived from the local address
+    /// used to reach the HEOS device and `listen_port`.
+    pub fn new(
+        connector: C,
+        audio: AudioStream,
+        stream_url: Option<Url>,
+        listen_port: u16,
+    ) -> Self {
+        Self {
+            connector,
+            player: None,
+            audio,
+            stream_url,
+            listen_port,
+            playing: None,
+            pending: None,
+            retry_delay: MIN_RETRY_DELAY,
+        }
+    }
+
+    /// Handle `events` until the channel closes or `shutdown` completes.
+    pub async fn run(
+        mut self,
+        mut events: mpsc::Receiver<Event>,
+        shutdown: impl Future<Output = ()>,
+    ) {
+        tokio::pin!(shutdown);
+        let retry = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(retry);
+
+        loop {
+            tokio::select! {
+                () = &mut shutdown => break,
+                event = events.recv() => match event {
+                    Some(Event::AudioStarted(format)) => {
+                        self.pending = Some(format);
+                        self.retry_delay = MIN_RETRY_DELAY;
+                        retry.as_mut().reset(Instant::now());
+                    }
+                    Some(event @ Event::Volume { .. }) => {
+                        tracing::debug!(?event, "Ignoring volume change");
+                    }
+                    None => break,
+                },
+                () = &mut retry, if self.pending.is_some() => {
+                    let Some(format) = self.pending else { continue };
+                    match self.start(format).await {
+                        Ok(()) => self.pending = None,
+                        Err(err) => {
+                            tracing::warn!(
+                                "Failed to start playback, retrying in {:?}: {err:#}",
+                                self.retry_delay
+                            );
+                            retry.as_mut().reset(Instant::now() + self.retry_delay);
+                            self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Make sure the player plays the stream in `format`.
+    async fn start(&mut self, format: Format) -> anyhow::Result<()> {
+        if self.playing == Some(format) && self.audio.listeners() > 0 {
+            tracing::debug!("Player is still listening to the stream");
+            return Ok(());
+        }
+
+        let player = match &mut self.player {
+            Some(player) => player,
+            None => self.player.insert(self.connector.connect().await?),
+        };
+        let url = match &self.stream_url {
+            Some(url) => url.clone(),
+            None => default_stream_url(player.device_ip(), self.listen_port)?,
+        };
+
+        tracing::info!(%url, "Starting playback");
+        if let Err(err) = player.play_url(&url).await {
+            // The connection may be broken, so reconnect on the next attempt.
+            self.player = None;
+            return Err(err);
+        }
+        self.playing = Some(format);
+        Ok(())
+    }
+}
+
+/// URL of the stream on the local address used to reach `device_ip`.
+fn default_stream_url(device_ip: IpAddr, port: u16) -> anyhow::Result<Url> {
+    let ip = heos::local_ip_towards(device_ip)
+        .with_context(|| format!("Failed to find local address towards {device_ip}"))?;
+    let url = format!("http://{}{STREAM_PATH}", SocketAddr::new(ip, port));
+    Url::parse(&url).with_context(|| format!("Invalid stream URL {url}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    const FORMAT: Format = Format {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+
+    /// Log of the calls made to fake players, shared with the test.
+    #[derive(Debug, Default, Clone)]
+    struct Log(Arc<Mutex<Vec<String>>>);
+
+    impl Log {
+        fn push(&self, entry: String) {
+            self.0.lock().unwrap().push(entry);
+        }
+
+        fn entries(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct FakePlayer {
+        log: Log,
+        fail: bool,
+    }
+
+    impl Player for FakePlayer {
+        fn device_ip(&self) -> IpAddr {
+            IpAddr::from([127, 0, 0, 1])
+        }
+
+        async fn play_url(&mut self, url: &Url) -> anyhow::Result<()> {
+            self.log.push(format!("play {url}"));
+            if self.fail {
+                anyhow::bail!("play failed");
+            }
+            Ok(())
+        }
+    }
+
+    /// Connector whose first `failures` connects (or plays) fail.
+    struct FakeConnector {
+        log: Log,
+        failures: Mutex<usize>,
+        fail_play: bool,
+    }
+
+    impl Connector for FakeConnector {
+        type Player = FakePlayer;
+
+        async fn connect(&self) -> anyhow::Result<FakePlayer> {
+            self.log.push("connect".into());
+            let mut failures = self.failures.lock().unwrap();
+            let fail = *failures > 0;
+            *failures = failures.saturating_sub(1);
+            if fail && !self.fail_play {
+                anyhow::bail!("connect failed");
+            }
+            Ok(FakePlayer {
+                log: self.log.clone(),
+                fail,
+            })
+        }
+    }
+
+    /// Start a bridge with the given connector failures and return its log and event sender.
+    fn start(
+        failures: usize,
+        fail_play: bool,
+        stream_url: Option<&str>,
+    ) -> (Log, mpsc::Sender<Event>, AudioStream) {
+        let log = Log::default();
+        let connector = FakeConnector {
+            log: log.clone(),
+            failures: Mutex::new(failures),
+            fail_play,
+        };
+        let audio = AudioStream::new();
+        let bridge = Bridge::new(
+            connector,
+            audio.clone(),
+            stream_url.map(|url| url.parse().unwrap()),
+            8080,
+        );
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(bridge.run(rx, std::future::pending()));
+        (log, tx, audio)
+    }
+
+    /// Let the bridge process everything that is due within `duration`.
+    async fn advance(duration: Duration) {
+        tokio::time::sleep(duration).await;
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_starts_with_derived_url() {
+        let (log, tx, _audio) = start(0, false, None);
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries(),
+            ["connect", "play http://127.0.0.1:8080/stream.wav"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn configured_url_is_used() {
+        let (log, tx, _audio) = start(0, false, Some("http://bridge.example:1234/stream.wav"));
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries(),
+            ["connect", "play http://bridge.example:1234/stream.wav"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_is_retried_with_backoff() {
+        let (log, tx, _audio) = start(2, false, None);
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(log.entries(), ["connect"]);
+        advance(MIN_RETRY_DELAY).await;
+        assert_eq!(log.entries(), ["connect", "connect"]);
+        // The second retry waits twice as long.
+        advance(MIN_RETRY_DELAY).await;
+        assert_eq!(log.entries(), ["connect", "connect"]);
+        advance(MIN_RETRY_DELAY).await;
+        assert_eq!(
+            log.entries(),
+            [
+                "connect",
+                "connect",
+                "connect",
+                "play http://127.0.0.1:8080/stream.wav"
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_play_reconnects() {
+        let (log, tx, _audio) = start(1, true, None);
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(MIN_RETRY_DELAY + Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries(),
+            [
+                "connect",
+                "play http://127.0.0.1:8080/stream.wav",
+                "connect",
+                "play http://127.0.0.1:8080/stream.wav"
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_without_listener_plays_again() {
+        let (log, tx, _audio) = start(0, false, None);
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries(),
+            [
+                "connect",
+                "play http://127.0.0.1:8080/stream.wav",
+                "play http://127.0.0.1:8080/stream.wav"
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_with_listener_is_ignored() {
+        let (log, tx, audio) = start(0, false, None);
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+
+        let _listener = audio.subscribe();
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries(),
+            ["connect", "play http://127.0.0.1:8080/stream.wav"]
+        );
+
+        // A new format needs a new stream, even with a listener.
+        let other = Format {
+            sample_rate: 44_100,
+            channels: 2,
+        };
+        tx.send(Event::AudioStarted(other)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(log.entries().len(), 3);
+    }
+}

@@ -80,6 +80,12 @@ impl AudioStream {
         self.tx.receiver_count()
     }
 
+    /// Register a listener that receives nothing, until it is dropped.
+    #[cfg(test)]
+    pub(crate) fn subscribe(&self) -> impl Sized {
+        self.tx.subscribe()
+    }
+
     /// Build the HTTP body for a new listener.
     ///
     /// The body starts with a WAV header for the format of the first packet and ends when the

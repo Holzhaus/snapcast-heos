@@ -14,6 +14,7 @@
 
 //! Bridge a Snapcast stream to a HEOS player.
 
+pub mod bridge;
 pub mod config;
 pub mod heos;
 pub mod snapcast;
