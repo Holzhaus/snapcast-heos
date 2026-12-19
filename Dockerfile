@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
 # The builder runs natively on the build machine and cross-compiles a static musl binary for the
 # target platform. No dependency compiles C code, so Rust's bundled linker is all that is needed.
