@@ -22,12 +22,17 @@ use url::Url;
 /// Default Snapcast stream port.
 const DEFAULT_SNAPSERVER_PORT: u16 = 1704;
 
+/// Prefix of all environment variables.
+#[cfg(test)]
+const ENV_PREFIX: &str = "SH_";
+
 /// Default address of the HTTP server.
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 
 /// Bridge a Snapcast stream to a HEOS player.
 ///
-/// Every option can also be set through the environment variable shown in its help text.
+/// Every option can also be set through the environment variable shown in its help text. All of
+/// them start with `SH_`.
 #[derive(Debug, Clone, Parser)]
 #[command(
     version,
@@ -36,15 +41,15 @@ pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 )]
 pub struct Config {
     /// Hostname or IP address of the Snapcast server.
-    #[arg(long, env = "SNAPSERVER_HOST")]
+    #[arg(long, env = "SH_SNAPSERVER_HOST")]
     pub snapserver_host: String,
 
     /// Stream port of the Snapcast server.
-    #[arg(long, env = "SNAPSERVER_PORT", default_value_t = DEFAULT_SNAPSERVER_PORT)]
+    #[arg(long, env = "SH_SNAPSERVER_PORT", default_value_t = DEFAULT_SNAPSERVER_PORT)]
     pub snapserver_port: u16,
 
     /// Client name reported to the Snapcast server.
-    #[arg(long, env = "SNAPCAST_CLIENT_NAME", default_value = "snapcast-heos")]
+    #[arg(long, env = "SH_CLIENT_NAME", default_value = "snapcast-heos")]
     pub client_name: String,
 
     /// Unique client ID reported to the Snapcast server.
@@ -52,24 +57,24 @@ pub struct Config {
     /// Snapcast identifies clients by this ID. It defaults to the MAC address, which changes
     /// whenever a container is recreated, so set it to keep the client's group and volume
     /// settings.
-    #[arg(long, env = "SNAPCAST_HOST_ID")]
+    #[arg(long, env = "SH_HOST_ID")]
     pub host_id: Option<String>,
 
     /// IP address of a HEOS device. Discovered with SSDP if not set.
     ///
     /// Any HEOS device on the network can control all players, so this does not have to be the
     /// device of the target player.
-    #[arg(long, env = "HEOS_HOST")]
+    #[arg(long, env = "SH_HEOS_HOST")]
     pub heos_host: Option<IpAddr>,
 
     /// Name or player ID (pid) of the HEOS player to play on.
     ///
     /// May be omitted if the HEOS system has exactly one player.
-    #[arg(long, env = "HEOS_PLAYER")]
+    #[arg(long, env = "SH_HEOS_PLAYER")]
     pub heos_player: Option<String>,
 
     /// Address the HTTP audio stream server listens on.
-    #[arg(long, env = "LISTEN_ADDRESS", default_value = DEFAULT_LISTEN)]
+    #[arg(long, env = "SH_LISTEN", default_value = DEFAULT_LISTEN)]
     pub listen: SocketAddr,
 
     /// URL under which the HEOS player can reach the audio stream.
@@ -77,11 +82,11 @@ pub struct Config {
     /// Defaults to `http://<ip>:<port>/stream.wav`, where `<ip>` is the local address used to
     /// reach the HEOS device and `<port>` the listen port. Set this when the bridge runs behind
     /// NAT, for example in a container without host networking.
-    #[arg(long, env = "STREAM_URL")]
+    #[arg(long, env = "SH_STREAM_URL")]
     pub stream_url: Option<Url>,
 
     /// Apply the volume and mute state set in Snapcast to the HEOS player.
-    #[arg(long, env = "SYNC_VOLUME")]
+    #[arg(long, env = "SH_SYNC_VOLUME")]
     pub sync_volume: bool,
 
     /// HEOS volume in percent that a Snapcast volume of 100% is mapped to.
@@ -90,7 +95,7 @@ pub struct Config {
     /// never be turned up further. Only used with `--sync-volume`.
     #[arg(
         long,
-        env = "SYNC_VOLUME_MAX",
+        env = "SH_SYNC_VOLUME_MAX",
         default_value_t = 100,
         value_parser = clap::value_parser!(u16).range(1..=100)
     )]
@@ -105,6 +110,28 @@ mod tests {
     fn verify_cli() {
         use clap::CommandFactory;
         Config::command().debug_assert();
+    }
+
+    /// Kubernetes sets `<SERVICE>_PORT`, `<SERVICE>_PORT_*` and `<SERVICE>_SERVICE_*` for every
+    /// service in the namespace, and a service named `sh` must not configure the bridge.
+    #[test]
+    fn environment_variables_are_prefixed() {
+        use clap::CommandFactory;
+        let command = Config::command();
+        let variables: Vec<_> = command
+            .get_arguments()
+            .filter_map(|arg| arg.get_env()?.to_str())
+            .collect();
+        assert!(!variables.is_empty());
+        for variable in variables {
+            let option = variable
+                .strip_prefix(ENV_PREFIX)
+                .unwrap_or_else(|| panic!("{variable} lacks the prefix {ENV_PREFIX}"));
+            assert!(
+                option != "PORT" && !option.starts_with("PORT_") && !option.starts_with("SERVICE_"),
+                "{variable} clashes with a Kubernetes service variable"
+            );
+        }
     }
 
     #[test]
