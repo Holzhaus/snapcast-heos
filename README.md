@@ -1,1 +1,109 @@
 # snapcast-heos
+
+Play a [Snapcast](https://github.com/badaix/snapcast) stream on a Denon or Marantz
+[HEOS](https://www.denon.com/heos) player.
+
+HEOS players can't run a Snapcast client, but they can play audio from a URL. `snapcast-heos`
+connects to your Snapcast server as a regular client, serves the audio as a WAV stream over HTTP
+and tells the HEOS player to play it:
+
+```text
+Snapcast server ──► snapcast-heos ──► http://<bridge>:8080/stream.wav ──► HEOS player
+                          │                                                    ▲
+                          └──────────── HEOS CLI (play, volume) ───────────────┘
+```
+
+Playback starts whenever audio starts on the Snapcast side: when the bridge starts, after a
+reconnect and when the stream format changes. If you switch the HEOS player to another source,
+the bridge leaves it alone until the Snapcast audio restarts.
+
+> [!NOTE]
+> This project is in early development. HEOS players buffer several seconds of audio, so playback
+> on the HEOS player is not in sync with other Snapcast clients.
+
+## Running with Docker
+
+Images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/holzhaus/snapcast-heos`.
+
+### Host networking
+
+With host networking, the bridge finds the HEOS system with SSDP and the HEOS player can reach the
+stream on the host's address. This is the simplest setup:
+
+```yaml
+services:
+  snapcast-heos:
+    image: ghcr.io/holzhaus/snapcast-heos:main
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      SNAPSERVER_HOST: snapserver.local
+      SNAPCAST_HOST_ID: snapcast-heos-living-room
+      HEOS_PLAYER: Living Room
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+```
+
+### Bridge networking
+
+Without host networking, SSDP discovery does not work and the container's own address is not
+reachable from the HEOS player. Set the HEOS device address and the URL under which the player can
+reach the published port:
+
+```yaml
+services:
+  snapcast-heos:
+    image: ghcr.io/holzhaus/snapcast-heos:main
+    restart: unless-stopped
+    ports:
+      - 8080:8080
+    environment:
+      SNAPSERVER_HOST: snapserver.local
+      SNAPCAST_HOST_ID: snapcast-heos-living-room
+      HEOS_HOST: 192.168.1.50
+      HEOS_PLAYER: Living Room
+      STREAM_URL: http://192.168.1.10:8080/stream.wav
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+```
+
+Here `192.168.1.50` is any HEOS device and `192.168.1.10` is the Docker host.
+
+The image has no shell, runs as user `65532` and needs no writable paths or capabilities, so the
+restrictions in the examples above are safe to keep.
+
+## Configuration
+
+Every option can be set as an environment variable or as a command-line flag (see `--help`).
+
+| Variable | Flag | Default | Description |
+| --- | --- | --- | --- |
+| `SNAPSERVER_HOST` | `--snapserver-host` | *(required)* | Hostname or IP address of the Snapcast server. |
+| `SNAPSERVER_PORT` | `--snapserver-port` | `1704` | Stream port of the Snapcast server. |
+| `SNAPCAST_CLIENT_NAME` | `--client-name` | `snapcast-heos` | Client name shown in Snapcast. |
+| `SNAPCAST_HOST_ID` | `--host-id` | MAC address | Unique client ID. Set it, because a container's MAC address changes when it is recreated, and Snapcast would then forget the client's group and volume. |
+| `HEOS_HOST` | `--heos-host` | SSDP discovery | IP address of any HEOS device in the system. |
+| `HEOS_PLAYER` | `--heos-player` | the only player | Name or player ID of the HEOS player. Required if the system has more than one player. |
+| `LISTEN_ADDRESS` | `--listen` | `0.0.0.0:8080` | Address of the HTTP stream server. |
+| `STREAM_URL` | `--stream-url` | derived | URL under which the HEOS player can reach the stream. Defaults to the local address used to reach the HEOS device. |
+| `SYNC_VOLUME` | `--sync-volume` | `false` | Apply the Snapcast volume and mute state to the HEOS player. |
+| `RUST_LOG` | | `info` | Log level, for example `debug` or `snapcast_heos=debug`. |
+
+> [!WARNING]
+> New Snapcast clients start at 100% volume. With `SYNC_VOLUME` enabled, the bridge sets the HEOS
+> player to that volume when playback starts. Lower the client's volume in Snapcast first.
+
+## Building
+
+```sh
+docker build -t snapcast-heos .
+```
+
+To build and test without Docker, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+[GNU General Public License, version 3](LICENSE.md).
