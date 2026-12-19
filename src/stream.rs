@@ -35,6 +35,9 @@ use crate::wav::{self, Format};
 /// Path under which the audio stream is served.
 pub const STREAM_PATH: &str = "/stream.wav";
 
+/// Path of the health check endpoint.
+pub const HEALTH_PATH: &str = "/healthz";
+
 /// Number of packets buffered for each listener before it starts losing audio.
 const BUFFER_PACKETS: usize = 512;
 
@@ -172,6 +175,7 @@ async fn serve_stream(State(audio): State<AudioStream>) -> impl IntoResponse {
 pub fn router(audio: AudioStream) -> Router {
     Router::new()
         .route(STREAM_PATH, get(serve_stream))
+        .route(HEALTH_PATH, get(|| async { "ok" }))
         .with_state(audio)
 }
 
@@ -244,6 +248,20 @@ mod tests {
     #[test]
     fn push_without_listeners_is_a_no_op() {
         AudioStream::new().push(FORMAT, &[0.5; 4]);
+    }
+
+    #[tokio::test]
+    async fn health_check_is_not_a_listener() {
+        let (audio, addr) = start().await;
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(b"GET /healthz HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        conn.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.ends_with("ok"), "{response}");
+        assert_eq!(audio.listeners(), 0);
     }
 
     #[tokio::test]
