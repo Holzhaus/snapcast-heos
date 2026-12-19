@@ -72,6 +72,10 @@ pub struct Config {
     /// NAT, for example in a container without host networking.
     #[arg(long, env = "STREAM_URL")]
     pub stream_url: Option<Url>,
+
+    /// Apply the volume and mute state set in Snapcast to the HEOS player.
+    #[arg(long, env = "SYNC_VOLUME")]
+    pub sync_volume: bool,
 }
 
 #[cfg(test)]
@@ -93,5 +97,6 @@ mod tests {
         assert_eq!(config.listen, "0.0.0.0:8080".parse().unwrap());
         assert!(config.heos_host.is_none());
         assert!(config.stream_url.is_none());
+        assert!(!config.sync_volume);
     }
 }

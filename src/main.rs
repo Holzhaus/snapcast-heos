@@ -69,7 +69,8 @@ async fn main() -> anyhow::Result<()> {
         audio.clone(),
         config.stream_url.clone(),
         config.listen.port(),
-    );
+    )
+    .sync_volume(config.sync_volume);
 
     let result = tokio::try_join!(
         async {

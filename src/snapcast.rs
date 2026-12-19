@@ -109,8 +109,14 @@ pub async fn run(
                     tracing::warn!(%reason, "Disconnected from Snapcast server");
                     detector.disconnected();
                 }
-                ClientEvent::VolumeChanged { volume, muted } => {
-                    let _ = events.send(Event::Volume { percent: volume, muted }).await;
+                // The initial volume is only reported as part of the server settings.
+                ClientEvent::ServerSettings { volume, muted, .. }
+                | ClientEvent::VolumeChanged { volume, muted } => {
+                    // Waiting for a busy bridge would stall the audio. Losing a volume change
+                    // is harmless, the current volume is applied again on the next one.
+                    if events.try_send(Event::Volume { percent: volume, muted }).is_err() {
+                        tracing::debug!(volume, muted, "Bridge is busy, dropping volume change");
+                    }
                 }
                 event => tracing::debug!(?event, "Snapcast event"),
             },

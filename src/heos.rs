@@ -21,7 +21,8 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use heos::channel::{Channel, TcpChannel};
 use heos::command::browse::PlayUrl;
-use heos::command::player::GetPlayers;
+use heos::command::player::{GetPlayers, SetMute, SetVolume};
+use heos::data::common::{MuteState, Volume};
 use heos::data::player::{PlayerId, PlayerInfo};
 use heos::{AdHoc, HeosConnection};
 use tokio_stream::StreamExt;
@@ -40,6 +41,13 @@ pub trait Player: Send {
 
     /// Play the stream at `url`.
     fn play_url(&mut self, url: &Url) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Set the volume in percent and the mute state.
+    fn set_volume(
+        &mut self,
+        percent: u16,
+        muted: bool,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
 /// Creates connections to a [`Player`].
@@ -71,6 +79,25 @@ impl Player for HeosPlayer {
             })
             .await
             .context("Failed to play stream")
+    }
+
+    async fn set_volume(&mut self, percent: u16, muted: bool) -> anyhow::Result<()> {
+        let level = Volume::new(percent.min(Volume::MAX))?;
+        self.connection
+            .command(SetVolume {
+                player_id: self.id,
+                level,
+            })
+            .await
+            .context("Failed to set volume")?;
+        let state = if muted { MuteState::On } else { MuteState::Off };
+        self.connection
+            .command(SetMute {
+                player_id: self.id,
+                state,
+            })
+            .await
+            .context("Failed to set mute state")
     }
 }
 

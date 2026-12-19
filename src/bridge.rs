@@ -46,6 +46,10 @@ pub struct Bridge<C: Connector> {
     /// Format of the stream that still has to be started on the player.
     pending: Option<Format>,
     retry_delay: Duration,
+    /// Whether Snapcast volume changes are applied to the player.
+    sync_volume: bool,
+    /// Last volume in percent and mute state received from Snapcast.
+    volume: Option<(u16, bool)>,
 }
 
 impl<C: Connector> Bridge<C> {
@@ -68,7 +72,16 @@ impl<C: Connector> Bridge<C> {
             playing: None,
             pending: None,
             retry_delay: MIN_RETRY_DELAY,
+            sync_volume: false,
+            volume: None,
         }
+    }
+
+    /// Apply the volume and mute state of the Snapcast client to the player.
+    #[must_use]
+    pub fn sync_volume(mut self, enabled: bool) -> Self {
+        self.sync_volume = enabled;
+        self
     }
 
     /// Handle `events` until the channel closes or `shutdown` completes.
@@ -90,8 +103,15 @@ impl<C: Connector> Bridge<C> {
                         self.retry_delay = MIN_RETRY_DELAY;
                         retry.as_mut().reset(Instant::now());
                     }
-                    Some(event @ Event::Volume { .. }) => {
-                        tracing::debug!(?event, "Ignoring volume change");
+                    Some(Event::Volume { percent, muted }) => {
+                        // Snapcast reports the same volume repeatedly, for example in the server
+                        // settings and as a volume change.
+                        if self.sync_volume && self.volume != Some((percent, muted)) {
+                            self.volume = Some((percent, muted));
+                            if self.playing.is_some() {
+                                self.apply_volume().await;
+                            }
+                        }
                     }
                     None => break,
                 },
@@ -136,7 +156,22 @@ impl<C: Connector> Bridge<C> {
             return Err(err);
         }
         self.playing = Some(format);
+        self.apply_volume().await;
         Ok(())
+    }
+
+    /// Apply the last received Snapcast volume to the connected player.
+    ///
+    /// Failures are only logged: the volume is applied again on the next change or start.
+    async fn apply_volume(&mut self) {
+        let (Some((percent, muted)), Some(player)) = (self.volume, &mut self.player) else {
+            return;
+        };
+        tracing::info!(percent, muted, "Setting volume");
+        if let Err(err) = player.set_volume(percent, muted).await {
+            tracing::warn!("Failed to set volume: {err:#}");
+            self.player = None;
+        }
     }
 }
 
@@ -190,6 +225,11 @@ mod tests {
             }
             Ok(())
         }
+
+        async fn set_volume(&mut self, percent: u16, muted: bool) -> anyhow::Result<()> {
+            self.log.push(format!("volume {percent} muted={muted}"));
+            Ok(())
+        }
     }
 
     /// Connector whose first `failures` connects (or plays) fail.
@@ -223,6 +263,15 @@ mod tests {
         fail_play: bool,
         stream_url: Option<&str>,
     ) -> (Log, mpsc::Sender<Event>, AudioStream) {
+        start_with_sync(failures, fail_play, stream_url, false)
+    }
+
+    fn start_with_sync(
+        failures: usize,
+        fail_play: bool,
+        stream_url: Option<&str>,
+        sync_volume: bool,
+    ) -> (Log, mpsc::Sender<Event>, AudioStream) {
         let log = Log::default();
         let connector = FakeConnector {
             log: log.clone(),
@@ -235,7 +284,8 @@ mod tests {
             audio.clone(),
             stream_url.map(|url| url.parse().unwrap()),
             8080,
-        );
+        )
+        .sync_volume(sync_volume);
         let (tx, rx) = mpsc::channel(8);
         tokio::spawn(bridge.run(rx, std::future::pending()));
         (log, tx, audio)
@@ -347,5 +397,53 @@ mod tests {
         tx.send(Event::AudioStarted(other)).await.unwrap();
         advance(Duration::from_millis(1)).await;
         assert_eq!(log.entries().len(), 3);
+    }
+
+    const VOLUME: Event = Event::Volume {
+        percent: 30,
+        muted: false,
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn volume_is_ignored_without_sync() {
+        let (log, tx, _audio) = start(0, false, None);
+        tx.send(VOLUME).await.unwrap();
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        tx.send(VOLUME).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries(),
+            ["connect", "play http://127.0.0.1:8080/stream.wav"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn volume_is_applied_on_start_and_change() {
+        let (log, tx, _audio) = start_with_sync(0, false, None, true);
+        // Before playback starts, the volume is only remembered.
+        tx.send(VOLUME).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert!(log.entries().is_empty());
+
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        // Repeated volumes are only applied once.
+        tx.send(VOLUME).await.unwrap();
+        tx.send(Event::Volume {
+            percent: 40,
+            muted: true,
+        })
+        .await
+        .unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries(),
+            [
+                "connect",
+                "play http://127.0.0.1:8080/stream.wav",
+                "volume 30 muted=false",
+                "volume 40 muted=true"
+            ]
+        );
     }
 }
