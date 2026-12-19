@@ -83,6 +83,18 @@ pub struct Config {
     /// Apply the volume and mute state set in Snapcast to the HEOS player.
     #[arg(long, env = "SYNC_VOLUME")]
     pub sync_volume: bool,
+
+    /// HEOS volume in percent that a Snapcast volume of 100% is mapped to.
+    ///
+    /// Snapcast volumes are scaled to the range from 0 to this value, so that the HEOS player can
+    /// never be turned up further. Only used with `--sync-volume`.
+    #[arg(
+        long,
+        env = "SYNC_VOLUME_MAX",
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u16).range(1..=100)
+    )]
+    pub sync_volume_max: u16,
 }
 
 #[cfg(test)]
@@ -105,5 +117,22 @@ mod tests {
         assert!(config.heos_host.is_none());
         assert!(config.stream_url.is_none());
         assert!(!config.sync_volume);
+        assert_eq!(config.sync_volume_max, 100);
+    }
+
+    #[test]
+    fn sync_volume_max_is_a_percentage() {
+        let parse = |max| {
+            Config::try_parse_from([
+                "snapcast-heos",
+                "--snapserver-host",
+                "snap",
+                "--sync-volume-max",
+                max,
+            ])
+        };
+        assert_eq!(parse("40").unwrap().sync_volume_max, 40);
+        assert!(parse("0").is_err());
+        assert!(parse("101").is_err());
     }
 }

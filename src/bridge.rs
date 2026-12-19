@@ -31,6 +31,9 @@ use crate::wav::Format;
 /// Delay before the first retry of a failed playback start.
 const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
 
+/// Highest volume of a HEOS player in percent.
+const MAX_VOLUME: u16 = 100;
+
 /// Maximum delay between retries of a failed playback start.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
@@ -50,6 +53,8 @@ pub struct Bridge<C: Connector> {
     sync_volume: bool,
     /// Last volume in percent and mute state received from Snapcast.
     volume: Option<(u16, bool)>,
+    /// HEOS volume in percent that a Snapcast volume of 100% is mapped to.
+    max_volume: u16,
 }
 
 impl<C: Connector> Bridge<C> {
@@ -74,6 +79,7 @@ impl<C: Connector> Bridge<C> {
             retry_delay: MIN_RETRY_DELAY,
             sync_volume: false,
             volume: None,
+            max_volume: MAX_VOLUME,
         }
     }
 
@@ -81,6 +87,13 @@ impl<C: Connector> Bridge<C> {
     #[must_use]
     pub fn sync_volume(mut self, enabled: bool) -> Self {
         self.sync_volume = enabled;
+        self
+    }
+
+    /// Map a Snapcast volume of 100% to `percent` on the player, scaling all other volumes.
+    #[must_use]
+    pub fn max_volume(mut self, percent: u16) -> Self {
+        self.max_volume = percent.min(MAX_VOLUME);
         self
     }
 
@@ -175,12 +188,19 @@ impl<C: Connector> Bridge<C> {
         let (Some((percent, muted)), Some(player)) = (self.volume, &mut self.player) else {
             return;
         };
-        tracing::info!(percent, muted, "Setting volume");
-        if let Err(err) = player.set_volume(percent, muted).await {
+        let level = scale_volume(percent, self.max_volume);
+        tracing::info!(snapcast = percent, heos = level, muted, "Setting volume");
+        if let Err(err) = player.set_volume(level, muted).await {
             tracing::warn!("Failed to set volume: {err:#}");
             self.player = None;
         }
     }
+}
+
+/// Scale a Snapcast volume in percent to the range from 0 to `max`, rounding to the nearest step.
+fn scale_volume(percent: u16, max: u16) -> u16 {
+    let scaled = (u32::from(percent.min(MAX_VOLUME)) * u32::from(max) + 50) / 100;
+    u16::try_from(scaled).unwrap_or(max)
 }
 
 /// URL of the stream on the local address used to reach `device_ip`.
@@ -271,14 +291,15 @@ mod tests {
         fail_play: bool,
         stream_url: Option<&str>,
     ) -> (Log, mpsc::Sender<Event>, AudioStream) {
-        start_with_sync(failures, fail_play, stream_url, false)
+        start_with_sync(failures, fail_play, stream_url, None)
     }
 
+    /// Start a bridge that syncs the volume up to `max_volume`, if set.
     fn start_with_sync(
         failures: usize,
         fail_play: bool,
         stream_url: Option<&str>,
-        sync_volume: bool,
+        max_volume: Option<u16>,
     ) -> (Log, mpsc::Sender<Event>, AudioStream) {
         let log = Log::default();
         let connector = FakeConnector {
@@ -293,7 +314,8 @@ mod tests {
             stream_url.map(|url| url.parse().unwrap()),
             8080,
         )
-        .sync_volume(sync_volume);
+        .sync_volume(max_volume.is_some())
+        .max_volume(max_volume.unwrap_or(MAX_VOLUME));
         let (tx, rx) = mpsc::channel(8);
         tokio::spawn(bridge.run(rx, std::future::pending()));
         (log, tx, audio)
@@ -427,7 +449,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn volume_is_applied_on_start_and_change() {
-        let (log, tx, _audio) = start_with_sync(0, false, None, true);
+        let (log, tx, _audio) = start_with_sync(0, false, None, Some(MAX_VOLUME));
         // Before playback starts, the volume is only remembered.
         tx.send(VOLUME).await.unwrap();
         advance(Duration::from_millis(1)).await;
@@ -482,5 +504,48 @@ mod tests {
             .await
             .expect("bridge should stop")
             .unwrap();
+    }
+
+    #[test]
+    fn volume_is_scaled_to_maximum() {
+        assert_eq!(scale_volume(100, 100), 100);
+        assert_eq!(scale_volume(37, 100), 37);
+        assert_eq!(scale_volume(100, 40), 40);
+        assert_eq!(scale_volume(50, 40), 20);
+        assert_eq!(scale_volume(0, 40), 0);
+        // Rounded to the nearest step.
+        assert_eq!(scale_volume(1, 40), 0);
+        assert_eq!(scale_volume(2, 40), 1);
+        // Out-of-range input never exceeds the maximum.
+        assert_eq!(scale_volume(150, 40), 40);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn synced_volume_is_limited() {
+        let (log, tx, _audio) = start_with_sync(0, false, None, Some(40));
+        tx.send(Event::Volume {
+            percent: 100,
+            muted: false,
+        })
+        .await
+        .unwrap();
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        tx.send(Event::Volume {
+            percent: 50,
+            muted: false,
+        })
+        .await
+        .unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries(),
+            [
+                "connect",
+                "play http://127.0.0.1:8080/stream.wav",
+                "volume 40 muted=false",
+                "volume 20 muted=false"
+            ]
+        );
     }
 }
