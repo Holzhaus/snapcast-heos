@@ -1,0 +1,26 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: ['config:recommended'],
+  // Matches the commit conventions in CONTRIBUTING.md.
+  semanticCommits: 'enabled',
+  semanticCommitType: 'chore',
+  semanticCommitScope: 'deps',
+  customManagers: [
+    {
+      customType: 'regex',
+      description: 'Rust toolchain pinned in rust-toolchain.toml',
+      managerFilePatterns: ['/(^|/)rust-toolchain\\.toml$/'],
+      matchStrings: ['channel\\s*=\\s*"(?<currentValue>\\d+\\.\\d+(?:\\.\\d+)?)"'],
+      depNameTemplate: 'rust',
+      // The tags of the Rust image, so the version matches the build image in the Dockerfile.
+      datasourceTemplate: 'docker',
+    },
+  ],
+  packageRules: [
+    {
+      description: 'Update the Rust toolchain and the Rust build image together',
+      matchDepNames: ['/^(docker\\.io/library/)?rust$/'],
+      groupName: 'Rust',
+    },
+  ],
+}
