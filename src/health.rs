@@ -41,7 +41,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 )]
 pub struct HealthCheck {
     /// Address the bridge's HTTP server listens on.
-    #[arg(long, env = "LISTEN_ADDRESS", default_value = DEFAULT_LISTEN)]
+    #[arg(long, env = "SH_LISTEN", default_value = DEFAULT_LISTEN)]
     pub listen: SocketAddr,
 }
 

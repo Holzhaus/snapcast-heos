@@ -43,7 +43,7 @@ jobs:
           docker run --rm "${restrictions[@]}" snapcast-heos:test --version
           # Neither Snapcast nor HEOS is reachable, so the bridge keeps retrying.
           docker run -d --name smoke-test "${restrictions[@]}" \
-            -e SNAPSERVER_HOST=127.0.0.1 -e HEOS_HOST=127.0.0.1 snapcast-heos:test
+            -e SH_SNAPSERVER_HOST=127.0.0.1 -e SH_HEOS_HOST=127.0.0.1 snapcast-heos:test
           for _ in $(seq 20); do
             health=$(docker inspect -f '{{.State.Health.Status}}' smoke-test)
             [ "$health" = healthy ] && break

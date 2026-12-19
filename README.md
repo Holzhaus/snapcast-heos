@@ -37,9 +37,9 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
-      SNAPSERVER_HOST: snapserver.local
-      SNAPCAST_HOST_ID: snapcast-heos-living-room
-      HEOS_PLAYER: Living Room
+      SH_SNAPSERVER_HOST: snapserver.local
+      SH_HOST_ID: snapcast-heos-living-room
+      SH_HEOS_PLAYER: Living Room
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -59,11 +59,11 @@ services:
     ports:
       - 8080:8080
     environment:
-      SNAPSERVER_HOST: snapserver.local
-      SNAPCAST_HOST_ID: snapcast-heos-living-room
-      HEOS_HOST: 192.168.1.50
-      HEOS_PLAYER: Living Room
-      STREAM_URL: http://192.168.1.10:8080/stream.wav
+      SH_SNAPSERVER_HOST: snapserver.local
+      SH_HOST_ID: snapcast-heos-living-room
+      SH_HEOS_HOST: 192.168.1.50
+      SH_HEOS_PLAYER: Living Room
+      SH_STREAM_URL: http://192.168.1.10:8080/stream.wav
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -91,27 +91,30 @@ the HEOS player are reachable, because the bridge reconnects to them on its own.
 
 ## Configuration
 
-Every option can be set as an environment variable or as a command-line flag (see `--help`).
+Every option can be set as an environment variable or as a command-line flag (see `--help`). The
+variables share the prefix `SH_` (short for Snapcast-HEOS), so that the variables Kubernetes
+creates for other services in the namespace, such as `SNAPSERVER_PORT` for a service named
+`snapserver`, do not change the configuration.
 
 | Variable | Flag | Default | Description |
 | --- | --- | --- | --- |
-| `SNAPSERVER_HOST` | `--snapserver-host` | *(required)* | Hostname or IP address of the Snapcast server. |
-| `SNAPSERVER_PORT` | `--snapserver-port` | `1704` | Stream port of the Snapcast server. |
-| `SNAPCAST_CLIENT_NAME` | `--client-name` | `snapcast-heos` | Client name shown in Snapcast. |
-| `SNAPCAST_HOST_ID` | `--host-id` | MAC address | Unique client ID. Set it, because a container's MAC address changes when it is recreated, and Snapcast would then forget the client's group and volume. |
-| `HEOS_HOST` | `--heos-host` | SSDP discovery | IP address of any HEOS device in the system. |
-| `HEOS_PLAYER` | `--heos-player` | the only player | Name or player ID of the HEOS player. Required if the system has more than one player. |
-| `LISTEN_ADDRESS` | `--listen` | `0.0.0.0:8080` | Address of the HTTP stream server. |
-| `STREAM_URL` | `--stream-url` | derived | URL under which the HEOS player can reach the stream. Defaults to the local address used to reach the HEOS device. |
-| `SYNC_VOLUME` | `--sync-volume` | `false` | Apply the Snapcast volume and mute state to the HEOS player. |
-| `SYNC_VOLUME_MAX` | `--sync-volume-max` | `100` | HEOS volume in percent that a Snapcast volume of 100% is mapped to. Lower Snapcast volumes are scaled accordingly. |
+| `SH_SNAPSERVER_HOST` | `--snapserver-host` | *(required)* | Hostname or IP address of the Snapcast server. |
+| `SH_SNAPSERVER_PORT` | `--snapserver-port` | `1704` | Stream port of the Snapcast server. |
+| `SH_CLIENT_NAME` | `--client-name` | `snapcast-heos` | Client name shown in Snapcast. |
+| `SH_HOST_ID` | `--host-id` | MAC address | Unique client ID. Set it, because a container's MAC address changes when it is recreated, and Snapcast would then forget the client's group and volume. |
+| `SH_HEOS_HOST` | `--heos-host` | SSDP discovery | IP address of any HEOS device in the system. |
+| `SH_HEOS_PLAYER` | `--heos-player` | the only player | Name or player ID of the HEOS player. Required if the system has more than one player. |
+| `SH_LISTEN` | `--listen` | `0.0.0.0:8080` | Address of the HTTP stream server. |
+| `SH_STREAM_URL` | `--stream-url` | derived | URL under which the HEOS player can reach the stream. Defaults to the local address used to reach the HEOS device. |
+| `SH_SYNC_VOLUME` | `--sync-volume` | `false` | Apply the Snapcast volume and mute state to the HEOS player. |
+| `SH_SYNC_VOLUME_MAX` | `--sync-volume-max` | `100` | HEOS volume in percent that a Snapcast volume of 100% is mapped to. Lower Snapcast volumes are scaled accordingly. |
 | `RUST_LOG` | | `info` | Log level, for example `debug` or `snapcast_heos=debug`. |
 
 > [!WARNING]
-> New Snapcast clients start at 100% volume. With `SYNC_VOLUME` enabled, the bridge sets the HEOS
-> player to that volume when playback starts. Set `SYNC_VOLUME_MAX` to a safe level, or lower the
-> client's volume in Snapcast first. With `SYNC_VOLUME_MAX=40`, for example, 100% in Snapcast sets
-> the HEOS player to 40% and 50% sets it to 20%.
+> New Snapcast clients start at 100% volume. With `SH_SYNC_VOLUME` enabled, the bridge sets the
+> HEOS player to that volume when playback starts. Set `SH_SYNC_VOLUME_MAX` to a safe level, or
+> lower the client's volume in Snapcast first. With `SH_SYNC_VOLUME_MAX=40`, for example, 100% in
+> Snapcast sets the HEOS player to 40% and 50% sets it to 20%.
 
 ## Building
 
