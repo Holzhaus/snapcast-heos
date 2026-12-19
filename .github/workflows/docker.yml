@@ -11,7 +11,7 @@ permissions: {}
 
 jobs:
   image:
-    name: Build and publish
+    name: Build docker image
     runs-on: ubuntu-latest
     permissions:
       contents: read
