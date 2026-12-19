@@ -60,10 +60,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(address = %config.listen, "Serving audio stream");
 
     let (events_tx, events_rx) = mpsc::channel(EVENT_BUFFER);
-    let connector = HeosConnector {
-        host: config.heos_host,
-        player: config.heos_player.clone(),
-    };
+    let connector = HeosConnector::new(config.heos_host, config.heos_player.clone());
     let bridge = Bridge::new(
         connector,
         audio.clone(),

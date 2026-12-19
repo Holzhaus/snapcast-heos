@@ -34,6 +34,27 @@ const HEOS_PORT: u16 = 1255;
 /// How long to wait for HEOS devices to answer an SSDP search.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Time limit for connecting to a HEOS device and for each command.
+///
+/// Commands sent on a connection that broke, for example because the device restarted, are
+/// never answered.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Await `future` for at most [`COMMAND_TIMEOUT`], adding `failure` as context to errors.
+async fn timed<T, E>(
+    failure: impl Into<String>,
+    future: impl Future<Output = Result<T, E>>,
+) -> anyhow::Result<T>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let failure = failure.into();
+    match tokio::time::timeout(COMMAND_TIMEOUT, future).await {
+        Ok(result) => result.context(failure),
+        Err(_) => bail!("{failure}: no answer within {COMMAND_TIMEOUT:?}"),
+    }
+}
+
 /// A player that can play the audio stream.
 pub trait Player: Send {
     /// IP address of the HEOS device this player is controlled through.
@@ -72,54 +93,63 @@ impl Player for HeosPlayer {
     }
 
     async fn play_url(&mut self, url: &Url) -> anyhow::Result<()> {
-        self.connection
-            .command(PlayUrl {
-                player_id: self.id,
-                url: url.clone(),
-            })
-            .await
-            .context("Failed to play stream")
+        let command = PlayUrl {
+            player_id: self.id,
+            url: url.clone(),
+        };
+        timed("Failed to play stream", self.connection.command(command)).await
     }
 
     async fn set_volume(&mut self, percent: u16, muted: bool) -> anyhow::Result<()> {
         let level = Volume::new(percent.min(Volume::MAX))?;
-        self.connection
-            .command(SetVolume {
-                player_id: self.id,
-                level,
-            })
-            .await
-            .context("Failed to set volume")?;
+        let command = SetVolume {
+            player_id: self.id,
+            level,
+        };
+        timed("Failed to set volume", self.connection.command(command)).await?;
         let state = if muted { MuteState::On } else { MuteState::Off };
-        self.connection
-            .command(SetMute {
-                player_id: self.id,
-                state,
-            })
-            .await
-            .context("Failed to set mute state")
+        let command = SetMute {
+            player_id: self.id,
+            state,
+        };
+        timed("Failed to set mute state", self.connection.command(command)).await
     }
 }
 
 /// Connects to a HEOS player, optionally through a fixed HEOS device.
 #[derive(Debug, Clone)]
 pub struct HeosConnector {
-    /// HEOS device to connect to. Discovered with SSDP if not set.
-    pub host: Option<IpAddr>,
-    /// Name or ID of the player. Only needed if the system has more than one player.
-    pub player: Option<String>,
+    host: Option<IpAddr>,
+    port: u16,
+    player: Option<String>,
 }
 
 impl HeosConnector {
+    /// Create a connector.
+    ///
+    /// It connects to the HEOS device at `host`, or discovers one with SSDP if not set. `player`
+    /// is the name or ID of the player and only needed if the system has more than one player.
+    pub fn new(host: Option<IpAddr>, player: Option<String>) -> Self {
+        Self {
+            host,
+            port: HEOS_PORT,
+            player,
+        }
+    }
+
     /// Connect to the configured HEOS device or discover one.
     async fn connect_device(&self) -> anyhow::Result<(HeosConnection<AdHoc>, IpAddr)> {
         if let Some(ip) = self.host {
-            let channel = Channel::new(TcpChannel::new(SocketAddr::new(ip, HEOS_PORT)))
-                .await
-                .with_context(|| format!("Failed to connect to HEOS device at {ip}"))?;
-            let connection = HeosConnection::from_channel(channel)
-                .await
-                .context("Failed to initialize HEOS connection")?;
+            let channel = timed(
+                format!("Failed to connect to HEOS device at {ip}"),
+                Channel::new(TcpChannel::new(SocketAddr::new(ip, self.port))),
+            )
+            .await?;
+            let connection = timed(
+                "Failed to initialize HEOS connection",
+                HeosConnection::from_channel(channel),
+            )
+            .await?;
             return Ok((connection, ip));
         }
 
@@ -132,10 +162,11 @@ impl HeosConnector {
             .context("No HEOS device found")?;
         let ip = device.ip();
         tracing::info!(%ip, "Found HEOS device");
-        let connection = device
-            .connect()
-            .await
-            .with_context(|| format!("Failed to connect to HEOS device at {ip}"))?;
+        let connection = timed(
+            format!("Failed to connect to HEOS device at {ip}"),
+            device.connect(),
+        )
+        .await?;
         Ok((connection, ip))
     }
 }
@@ -145,10 +176,11 @@ impl Connector for HeosConnector {
 
     async fn connect(&self) -> anyhow::Result<HeosPlayer> {
         let (connection, device_ip) = self.connect_device().await?;
-        let players = connection
-            .command(GetPlayers::default())
-            .await
-            .context("Failed to list HEOS players")?;
+        let players = timed(
+            "Failed to list HEOS players",
+            connection.command(GetPlayers::default()),
+        )
+        .await?;
         let player = select_player(&players, self.player.as_deref())?;
         tracing::info!(name = %player.name, id = %player.player_id, "Using HEOS player");
         Ok(HeosPlayer {
@@ -268,6 +300,30 @@ mod tests {
             select_player(&players, Some("2")).unwrap().name,
             "Living Room"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unresponsive_device_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept connections, but never answer.
+        tokio::spawn(async move {
+            let mut connections = Vec::new();
+            loop {
+                connections.push(listener.accept().await.unwrap());
+            }
+        });
+
+        let connector = HeosConnector {
+            port: addr.port(),
+            ..HeosConnector::new(Some(addr.ip()), None)
+        };
+        let err = connector
+            .connect()
+            .await
+            .err()
+            .expect("connect should fail");
+        assert!(err.to_string().contains("no answer"), "{err:#}");
     }
 
     #[test]
