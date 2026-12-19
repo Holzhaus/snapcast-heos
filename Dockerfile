@@ -43,4 +43,6 @@ RUN ["/usr/local/bin/snapcast-heos", "--version"]
 
 USER 65532:65532
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --start-interval=1s \
+    CMD ["/usr/local/bin/snapcast-heos", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/snapcast-heos"]
