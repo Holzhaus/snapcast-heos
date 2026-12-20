@@ -16,7 +16,9 @@ Snapcast server ──► snapcast-heos ──► http://<bridge>:8080/stream.wa
 
 Playback starts whenever audio starts on the Snapcast side: when the bridge starts, after a
 reconnect and when the stream format changes. If you switch the HEOS player to another source,
-the bridge leaves it alone until the Snapcast audio restarts.
+the bridge leaves it alone until the Snapcast audio restarts. To stop playback from Snapcast,
+mute the bridge's client: the bridge stops the HEOS player and starts it again when the client is
+unmuted.
 
 > [!NOTE]
 > This project is in early development. HEOS players buffer several seconds of audio, so playback
@@ -110,7 +112,7 @@ creates for other services in the namespace, such as `SNAPSERVER_PORT` for a ser
 | `SH_LISTEN` | `--listen` | `0.0.0.0:8080` | Address of the HTTP stream server. |
 | `SH_STREAM_URL` | `--stream-url` | derived | URL under which the HEOS player can reach the stream. Defaults to the local address used to reach the HEOS device. |
 | `SH_UPNP_STREAM` | `--upnp-stream` | `true` | Play the stream over UPnP, so that the HEOS player shows the current track. With `false`, the stream is started with the HEOS CLI and the player shows `Url Stream`. |
-| `SH_SYNC_VOLUME` | `--sync-volume` | `false` | Apply the Snapcast volume and mute state to the HEOS player. |
+| `SH_SYNC_VOLUME` | `--sync-volume` | `false` | Apply the Snapcast volume to the HEOS player. Muting the client stops playback in any case. |
 | `SH_SYNC_VOLUME_MAX` | `--sync-volume-max` | `100` | HEOS volume in percent that a Snapcast volume of 100% is mapped to. Lower Snapcast volumes are scaled accordingly. |
 | `RUST_LOG` | | `info` | Log level, for example `debug` or `snapcast_heos=debug`. |
 

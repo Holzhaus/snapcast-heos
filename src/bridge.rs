@@ -12,7 +12,8 @@
 //
 // SPDX-License-Identifier: GPL-3.0
 
-//! Starts playback on the HEOS player whenever Snapcast audio starts.
+//! Starts playback on the HEOS player whenever Snapcast audio starts, and stops it while the
+//! Snapcast client is muted.
 //!
 //! Over UPnP, every track gets a stream URL of its own. When the metadata changes, the next URL
 //! is announced to the player together with the new metadata, and the stream server ends the
@@ -74,6 +75,8 @@ pub struct Bridge<C: Connector> {
     metadata: watch::Receiver<Metadata>,
     /// Whether the metadata changed since the last track was played or announced.
     metadata_changed: bool,
+    /// Format of the Snapcast audio, once it started.
+    format: Option<Format>,
 }
 
 impl<C: Connector> Bridge<C> {
@@ -104,7 +107,13 @@ impl<C: Connector> Bridge<C> {
             track: 0,
             base_url: None,
             metadata_changed: false,
+            format: None,
         }
+    }
+
+    /// Whether the Snapcast client is muted.
+    fn muted(&self) -> bool {
+        self.volume.is_some_and(|(_, muted)| muted)
     }
 
     /// Play every track as a stream of its own, so that the player shows its metadata.
@@ -147,6 +156,11 @@ impl<C: Connector> Bridge<C> {
                 () = &mut shutdown => break,
                 event = events.recv() => match event {
                     Some(Event::AudioStarted(format)) => {
+                        self.format = Some(format);
+                        if self.muted() {
+                            tracing::info!("Snapcast client is muted, not starting playback");
+                            continue;
+                        }
                         self.pending = Some(format);
                         self.retry_delay = MIN_RETRY_DELAY;
                         retry.as_mut().reset(Instant::now());
@@ -154,13 +168,30 @@ impl<C: Connector> Bridge<C> {
                     Some(Event::Volume { percent, muted }) => {
                         // Snapcast reports the same volume repeatedly, for example in the server
                         // settings and as a volume change.
-                        if self.sync_volume && self.volume != Some((percent, muted)) {
-                            self.volume = Some((percent, muted));
-                            if self.playing.is_some() {
-                                tokio::select! {
-                                    () = self.apply_volume() => {}
-                                    () = &mut shutdown => break,
+                        if self.volume == Some((percent, muted)) {
+                            continue;
+                        }
+                        let was_muted = self.muted();
+                        self.volume = Some((percent, muted));
+                        if muted != was_muted {
+                            if muted {
+                                self.pending = None;
+                                if self.playing.is_some() {
+                                    tokio::select! {
+                                        () = self.stop() => {}
+                                        () = &mut shutdown => break,
+                                    }
                                 }
+                            } else if let Some(format) = self.format {
+                                tracing::info!("Snapcast client was unmuted");
+                                self.pending = Some(format);
+                                self.retry_delay = MIN_RETRY_DELAY;
+                                retry.as_mut().reset(Instant::now());
+                            }
+                        } else if self.sync_volume && self.playing.is_some() {
+                            tokio::select! {
+                                () = self.apply_volume() => {}
+                                () = &mut shutdown => break,
                             }
                         }
                     }
@@ -274,10 +305,35 @@ impl<C: Connector> Bridge<C> {
         }
     }
 
-    /// Apply the last received Snapcast volume to the connected player.
+    /// Stop playback, because the Snapcast client was muted.
+    ///
+    /// Failures are only logged: the player keeps playing until the client is muted again.
+    async fn stop(&mut self) {
+        tracing::info!("Snapcast client was muted, stopping playback");
+        self.playing = None;
+        let player = match &mut self.player {
+            Some(player) => player,
+            None => match self.connector.connect().await {
+                Ok(player) => self.player.insert(player),
+                Err(err) => {
+                    tracing::warn!("Failed to stop playback: {err:#}");
+                    return;
+                }
+            },
+        };
+        if let Err(err) = player.stop().await {
+            tracing::warn!("Failed to stop playback: {err:#}");
+            self.player = None;
+        }
+    }
+
+    /// Apply the last received Snapcast volume to the connected player, if enabled.
     ///
     /// Failures are only logged: the volume is applied again on the next change or start.
     async fn apply_volume(&mut self) {
+        if !self.sync_volume {
+            return;
+        }
         let (Some((percent, muted)), Some(player)) = (self.volume, &mut self.player) else {
             return;
         };
@@ -366,6 +422,11 @@ mod tests {
 
         async fn play_next(&mut self, url: &Url, metadata: &Metadata) -> anyhow::Result<()> {
             self.log.push(format!("next {url}{}", describe(metadata)));
+            Ok(())
+        }
+
+        async fn stop(&mut self) -> anyhow::Result<()> {
+            self.log.push("stop".into());
             Ok(())
         }
 
@@ -592,7 +653,7 @@ mod tests {
         tx.send(VOLUME).await.unwrap();
         tx.send(Event::Volume {
             percent: 40,
-            muted: true,
+            muted: false,
         })
         .await
         .unwrap();
@@ -603,7 +664,7 @@ mod tests {
                 "connect",
                 "play http://127.0.0.1:8080/stream.wav",
                 "volume 30 muted=false",
-                "volume 40 muted=true"
+                "volume 40 muted=false"
             ]
         );
     }
@@ -779,6 +840,93 @@ mod tests {
         assert_eq!(
             track_url(&with_query, 4).as_str(),
             "http://192.0.2.1/proxy/stream.wav?token=x&track=4"
+        );
+    }
+
+    fn volume(percent: u16, muted: bool) -> Event {
+        Event::Volume { percent, muted }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mute_stops_and_unmute_restarts_playback() {
+        let (log, tx, _audio) = start(0, false, None);
+        tx.send(volume(30, false)).await.unwrap();
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        tx.send(volume(30, true)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        // Volume changes while muted change nothing.
+        tx.send(volume(40, true)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        tx.send(volume(40, false)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries(),
+            [
+                "connect",
+                "play http://127.0.0.1:8080/stream.wav",
+                "stop",
+                "play http://127.0.0.1:8080/stream.wav",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn muted_client_does_not_start_playback() {
+        let (log, tx, _audio) = start(0, false, None);
+        tx.send(volume(30, true)).await.unwrap();
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_secs(10)).await;
+        assert!(log.entries().is_empty());
+
+        tx.send(volume(30, false)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries(),
+            ["connect", "play http://127.0.0.1:8080/stream.wav"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unmute_before_audio_starts_nothing() {
+        let (log, tx, _audio) = start(0, false, None);
+        tx.send(volume(30, true)).await.unwrap();
+        tx.send(volume(30, false)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert!(log.entries().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mute_cancels_a_pending_start() {
+        let (log, tx, _audio) = start(1, false, None);
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(log.entries(), ["connect"]);
+        tx.send(volume(30, true)).await.unwrap();
+        advance(MAX_RETRY_DELAY).await;
+        assert_eq!(log.entries(), ["connect"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn synced_volume_never_mutes_the_player() {
+        let (log, tx, _audio) = start_with_sync(0, false, None, Some(MAX_VOLUME));
+        tx.send(volume(30, false)).await.unwrap();
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        tx.send(volume(30, true)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        tx.send(volume(30, false)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries(),
+            [
+                "connect",
+                "play http://127.0.0.1:8080/stream.wav",
+                "volume 30 muted=false",
+                "stop",
+                "play http://127.0.0.1:8080/stream.wav",
+                "volume 30 muted=false",
+            ]
         );
     }
 }

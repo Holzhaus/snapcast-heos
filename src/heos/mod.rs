@@ -64,6 +64,9 @@ pub trait Player: Send {
         metadata: &Metadata,
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
+    /// Stop playback.
+    fn stop(&mut self) -> impl Future<Output = anyhow::Result<()>> + Send;
+
     /// Set the volume in percent and the mute state.
     fn set_volume(
         &mut self,
@@ -136,6 +139,20 @@ impl Player for HeosPlayer {
             Some(renderer) => renderer.set_next_uri(url, metadata).await,
             None => Ok(()),
         }
+    }
+
+    async fn stop(&mut self) -> anyhow::Result<()> {
+        if let Some(renderer) = &self.renderer {
+            return renderer.stop().await;
+        }
+        let command = Command::new("player/set_play_state")
+            .param("pid", self.id)
+            .param("state", "stop");
+        self.connection
+            .send(&command)
+            .await
+            .context("Failed to stop playback")?;
+        Ok(())
     }
 
     async fn set_volume(&mut self, percent: u16, muted: bool) -> anyhow::Result<()> {
@@ -446,6 +463,7 @@ mod tests {
             r#"{"heos": {"command": "browse/play_stream", "result": "success", "message": "pid=-42&url=x"}}"#,
             r#"{"heos": {"command": "player/set_volume", "result": "success", "message": "pid=-42&level=20"}}"#,
             r#"{"heos": {"command": "player/set_mute", "result": "success", "message": "pid=-42&state=on"}}"#,
+            r#"{"heos": {"command": "player/set_play_state", "result": "success", "message": "pid=-42&state=stop"}}"#,
         ])
         .await;
         let connector = HeosConnector {
@@ -459,6 +477,7 @@ mod tests {
         // Without UPnP, there is no next stream to announce.
         player.play_next(&url, &Metadata::default()).await.unwrap();
         player.set_volume(20, true).await.unwrap();
+        player.stop().await.unwrap();
         drop(player);
         assert_eq!(
             device.await.unwrap(),
@@ -468,6 +487,7 @@ mod tests {
                 "heos://browse/play_stream?pid=-42&url=http://192.0.2.1:8080/stream.wav",
                 "heos://player/set_volume?pid=-42&level=20",
                 "heos://player/set_mute?pid=-42&state=on",
+                "heos://player/set_play_state?pid=-42&state=stop",
             ]
         );
     }
