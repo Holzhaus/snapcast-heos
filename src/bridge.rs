@@ -13,19 +13,23 @@
 // SPDX-License-Identifier: GPL-3.0
 
 //! Starts playback on the HEOS player whenever Snapcast audio starts.
+//!
+//! Over UPnP, every track gets a stream URL of its own. When the metadata changes, the next URL
+//! is announced to the player together with the new metadata, and the stream server ends the
+//! current track as soon as the player requests the next one.
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::Context;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use url::Url;
 
 use crate::heos::{self, Connector, Player};
 use crate::snapcast::Event;
-use crate::stream::{AudioStream, STREAM_PATH};
+use crate::stream::{AudioStream, Metadata, STREAM_PATH};
 use crate::wav::Format;
 
 /// Delay before the first retry of a failed playback start.
@@ -36,6 +40,11 @@ const MAX_VOLUME: u16 = 100;
 
 /// Maximum delay between retries of a failed playback start.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// How long metadata has to stay the same before it is announced as the next track.
+///
+/// Snapcast sometimes reports a track change in several steps, which would each end a track.
+const NEXT_TRACK_DELAY: Duration = Duration::from_millis(500);
 
 /// Connects Snapcast events to a HEOS player.
 pub struct Bridge<C: Connector> {
@@ -55,6 +64,16 @@ pub struct Bridge<C: Connector> {
     volume: Option<(u16, bool)>,
     /// HEOS volume in percent that a Snapcast volume of 100% is mapped to.
     max_volume: u16,
+    /// Whether every track is played as a stream of its own, which needs UPnP.
+    tracks: bool,
+    /// Number of the last track that was played or announced.
+    track: u64,
+    /// URL of the stream without track number, once known.
+    base_url: Option<Url>,
+    /// What is playing according to Snapcast.
+    metadata: watch::Receiver<Metadata>,
+    /// Whether the metadata changed since the last track was played or announced.
+    metadata_changed: bool,
 }
 
 impl<C: Connector> Bridge<C> {
@@ -71,6 +90,7 @@ impl<C: Connector> Bridge<C> {
         Self {
             connector,
             player: None,
+            metadata: audio.subscribe_metadata(),
             audio,
             stream_url,
             listen_port,
@@ -80,7 +100,20 @@ impl<C: Connector> Bridge<C> {
             sync_volume: false,
             volume: None,
             max_volume: MAX_VOLUME,
+            tracks: false,
+            track: 0,
+            base_url: None,
+            metadata_changed: false,
         }
+    }
+
+    /// Play every track as a stream of its own, so that the player shows its metadata.
+    ///
+    /// The connector has to connect to players that support this.
+    #[must_use]
+    pub fn tracks(mut self, enabled: bool) -> Self {
+        self.tracks = enabled;
+        self
     }
 
     /// Apply the volume and mute state of the Snapcast client to the player.
@@ -106,6 +139,8 @@ impl<C: Connector> Bridge<C> {
         tokio::pin!(shutdown);
         let retry = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(retry);
+        let next_track = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(next_track);
 
         loop {
             tokio::select! {
@@ -131,6 +166,20 @@ impl<C: Connector> Bridge<C> {
                     }
                     None => break,
                 },
+                // The sender lives in `self.audio`, so this never fails.
+                Ok(()) = self.metadata.changed(), if self.tracks => {
+                    self.metadata_changed = true;
+                    next_track.as_mut().reset(Instant::now() + NEXT_TRACK_DELAY);
+                }
+                () = &mut next_track, if self.metadata_changed && self.pending.is_none() => {
+                    self.metadata_changed = false;
+                    if self.playing.is_some() {
+                        tokio::select! {
+                            () = self.announce_next_track() => {}
+                            () = &mut shutdown => break,
+                        }
+                    }
+                }
                 () = &mut retry, if self.pending.is_some() => {
                     let Some(format) = self.pending else { continue };
                     // Starting can take a while if the HEOS device does not answer.
@@ -165,13 +214,22 @@ impl<C: Connector> Bridge<C> {
             Some(player) => player,
             None => self.player.insert(self.connector.connect().await?),
         };
-        let url = match &self.stream_url {
+        let base_url = match &self.stream_url {
             Some(url) => url.clone(),
             None => default_stream_url(player.device_ip(), self.listen_port)?,
         };
+        let url = if self.tracks {
+            self.track += 1;
+            track_url(&base_url, self.track)
+        } else {
+            base_url.clone()
+        };
+        self.base_url = Some(base_url);
+        self.metadata_changed = false;
+        let metadata = self.metadata.borrow_and_update().clone();
 
         tracing::info!(%url, "Starting playback");
-        if let Err(err) = player.play_url(&url).await {
+        if let Err(err) = player.play(&url, &metadata).await {
             // The connection may be broken, so reconnect on the next attempt.
             self.player = None;
             return Err(err);
@@ -179,6 +237,41 @@ impl<C: Connector> Bridge<C> {
         self.playing = Some(format);
         self.apply_volume().await;
         Ok(())
+    }
+
+    /// Announce the current metadata as the next track, which the player switches to at once.
+    ///
+    /// Failures are only logged: the player keeps playing the current track.
+    async fn announce_next_track(&mut self) {
+        let Some(base_url) = &self.base_url else {
+            return;
+        };
+        // A player that was switched to another source would switch back to the stream once the
+        // other source's track ends.
+        if self.audio.listeners() == 0 {
+            tracing::debug!("Not announcing the next track, nobody is listening");
+            return;
+        }
+        let url = track_url(base_url, self.track + 1);
+        let player = match &mut self.player {
+            Some(player) => player,
+            None => match self.connector.connect().await {
+                Ok(player) => self.player.insert(player),
+                Err(err) => {
+                    tracing::warn!("Failed to announce the next track: {err:#}");
+                    return;
+                }
+            },
+        };
+        let metadata = self.metadata.borrow_and_update().clone();
+        tracing::info!(%url, "Announcing next track");
+        match player.play_next(&url, &metadata).await {
+            Ok(()) => self.track += 1,
+            Err(err) => {
+                tracing::warn!("Failed to announce the next track: {err:#}");
+                self.player = None;
+            }
+        }
     }
 
     /// Apply the last received Snapcast volume to the connected player.
@@ -201,6 +294,14 @@ impl<C: Connector> Bridge<C> {
 fn scale_volume(percent: u16, max: u16) -> u16 {
     let scaled = (u32::from(percent.min(MAX_VOLUME)) * u32::from(max) + 50) / 100;
     u16::try_from(scaled).unwrap_or(max)
+}
+
+/// URL of `track` of the stream at `base`.
+fn track_url(base: &Url, track: u64) -> Url {
+    let mut url = base.clone();
+    url.query_pairs_mut()
+        .append_pair("track", &track.to_string());
+    url
 }
 
 /// URL of the stream on the local address used to reach `device_ip`.
@@ -241,16 +342,30 @@ mod tests {
         fail: bool,
     }
 
+    /// ` (title)` for metadata with a title, for the log of a fake player.
+    fn describe(metadata: &Metadata) -> String {
+        if metadata.title.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", metadata.title)
+        }
+    }
+
     impl Player for FakePlayer {
         fn device_ip(&self) -> IpAddr {
             IpAddr::from([127, 0, 0, 1])
         }
 
-        async fn play_url(&mut self, url: &Url) -> anyhow::Result<()> {
-            self.log.push(format!("play {url}"));
+        async fn play(&mut self, url: &Url, metadata: &Metadata) -> anyhow::Result<()> {
+            self.log.push(format!("play {url}{}", describe(metadata)));
             if self.fail {
                 anyhow::bail!("play failed");
             }
+            Ok(())
+        }
+
+        async fn play_next(&mut self, url: &Url, metadata: &Metadata) -> anyhow::Result<()> {
+            self.log.push(format!("next {url}{}", describe(metadata)));
             Ok(())
         }
 
@@ -301,6 +416,21 @@ mod tests {
         stream_url: Option<&str>,
         max_volume: Option<u16>,
     ) -> (Log, mpsc::Sender<Event>, AudioStream) {
+        start_bridge(failures, fail_play, stream_url, max_volume, false)
+    }
+
+    /// Start a bridge that plays every track as a stream of its own.
+    fn start_with_tracks() -> (Log, mpsc::Sender<Event>, AudioStream) {
+        start_bridge(0, false, None, None, true)
+    }
+
+    fn start_bridge(
+        failures: usize,
+        fail_play: bool,
+        stream_url: Option<&str>,
+        max_volume: Option<u16>,
+        tracks: bool,
+    ) -> (Log, mpsc::Sender<Event>, AudioStream) {
         let log = Log::default();
         let connector = FakeConnector {
             log: log.clone(),
@@ -315,7 +445,8 @@ mod tests {
             8080,
         )
         .sync_volume(max_volume.is_some())
-        .max_volume(max_volume.unwrap_or(MAX_VOLUME));
+        .max_volume(max_volume.unwrap_or(MAX_VOLUME))
+        .tracks(tracks);
         let (tx, rx) = mpsc::channel(8);
         tokio::spawn(bridge.run(rx, std::future::pending()));
         (log, tx, audio)
@@ -546,6 +677,108 @@ mod tests {
                 "volume 40 muted=false",
                 "volume 20 muted=false"
             ]
+        );
+    }
+
+    fn titled(title: &str) -> Metadata {
+        Metadata {
+            title: title.into(),
+            ..Metadata::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metadata_changes_are_announced_as_next_tracks() {
+        let (log, tx, audio) = start_with_tracks();
+        let listener = audio.subscribe();
+        audio.set_metadata(titled("First"));
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries(),
+            [
+                "connect",
+                "play http://127.0.0.1:8080/stream.wav?track=1 (First)"
+            ]
+        );
+
+        // Changes in quick succession are announced once, after they settle.
+        audio.set_metadata(titled("Sec"));
+        advance(NEXT_TRACK_DELAY / 2).await;
+        audio.set_metadata(titled("Second"));
+        advance(NEXT_TRACK_DELAY / 2).await;
+        assert_eq!(log.entries().len(), 2);
+        advance(NEXT_TRACK_DELAY).await;
+        assert_eq!(
+            log.entries()[2..],
+            ["next http://127.0.0.1:8080/stream.wav?track=2 (Second)"]
+        );
+
+        // A restart continues the track numbers.
+        drop(listener);
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            log.entries()[3..],
+            ["play http://127.0.0.1:8080/stream.wav?track=3 (Second)"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metadata_before_playback_is_not_announced() {
+        let (log, tx, audio) = start_with_tracks();
+        audio.set_metadata(titled("Early"));
+        advance(NEXT_TRACK_DELAY * 2).await;
+        assert!(log.entries().is_empty());
+
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(NEXT_TRACK_DELAY * 2).await;
+        assert_eq!(
+            log.entries(),
+            [
+                "connect",
+                "play http://127.0.0.1:8080/stream.wav?track=1 (Early)"
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_track_is_not_announced_without_listener() {
+        let (log, tx, audio) = start_with_tracks();
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        audio.set_metadata(titled("Song"));
+        advance(NEXT_TRACK_DELAY * 2).await;
+        assert_eq!(
+            log.entries(),
+            ["connect", "play http://127.0.0.1:8080/stream.wav?track=1"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metadata_changes_are_ignored_without_tracks() {
+        let (log, tx, audio) = start(0, false, None);
+        tx.send(Event::AudioStarted(FORMAT)).await.unwrap();
+        advance(Duration::from_millis(1)).await;
+        audio.set_metadata(titled("Song"));
+        advance(NEXT_TRACK_DELAY * 2).await;
+        assert_eq!(
+            log.entries(),
+            ["connect", "play http://127.0.0.1:8080/stream.wav"]
+        );
+    }
+
+    #[test]
+    fn track_number_is_added_to_the_query() {
+        let base = Url::parse("http://192.0.2.1:8080/stream.wav").unwrap();
+        assert_eq!(
+            track_url(&base, 3).as_str(),
+            "http://192.0.2.1:8080/stream.wav?track=3"
+        );
+        let with_query = Url::parse("http://192.0.2.1/proxy/stream.wav?token=x").unwrap();
+        assert_eq!(
+            track_url(&with_query, 4).as_str(),
+            "http://192.0.2.1/proxy/stream.wav?token=x&track=4"
         );
     }
 }

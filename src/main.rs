@@ -20,6 +20,7 @@ use snapcast_heos::bridge::Bridge;
 use snapcast_heos::config::Config;
 use snapcast_heos::health::{self, HealthCheck};
 use snapcast_heos::heos::HeosConnector;
+use snapcast_heos::metadata;
 use snapcast_heos::snapcast;
 use snapcast_heos::stream::{self, AudioStream};
 use tokio::net::TcpListener;
@@ -68,7 +69,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(address = %config.listen, "Serving audio stream");
 
     let (events_tx, events_rx) = mpsc::channel(EVENT_BUFFER);
-    let connector = HeosConnector::new(config.heos_host, config.heos_player.clone());
+    let connector =
+        HeosConnector::new(config.heos_host, config.heos_player.clone()).upnp(config.upnp_stream);
     let bridge = Bridge::new(
         connector,
         audio.clone(),
@@ -76,7 +78,8 @@ async fn main() -> anyhow::Result<()> {
         config.listen.port(),
     )
     .sync_volume(config.sync_volume)
-    .max_volume(config.sync_volume_max);
+    .max_volume(config.sync_volume_max)
+    .tracks(config.upnp_stream);
 
     let result = tokio::try_join!(
         async {
@@ -98,6 +101,19 @@ async fn main() -> anyhow::Result<()> {
             bridge
                 .run(events_rx, shutdown.clone().cancelled_owned())
                 .await;
+            Ok(())
+        },
+        async {
+            if !config.disable_metadata {
+                metadata::run(
+                    config.snapserver_host.clone(),
+                    config.snapserver_control_port,
+                    config.client_match(),
+                    audio.clone(),
+                    shutdown.clone().cancelled_owned(),
+                )
+                .await;
+            }
             Ok(())
         },
     );

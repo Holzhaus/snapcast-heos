@@ -17,7 +17,10 @@
 use std::net::{IpAddr, SocketAddr};
 
 use clap::Parser;
+use clap::builder::BoolishValueParser;
 use url::Url;
+
+use crate::metadata::{ClientMatch, DEFAULT_CONTROL_PORT};
 
 /// Default Snapcast stream port.
 const DEFAULT_SNAPSERVER_PORT: u16 = 1704;
@@ -48,6 +51,14 @@ pub struct Config {
     #[arg(long, env = "SH_SNAPSERVER_PORT", default_value_t = DEFAULT_SNAPSERVER_PORT)]
     pub snapserver_port: u16,
 
+    /// Port of the JSON-RPC control interface of the Snapcast server.
+    ///
+    /// The bridge reads the title of the current track from it and passes it to the HEOS player.
+    #[arg(long, env = "SH_SNAPSERVER_CONTROL_PORT", default_value_t = DEFAULT_CONTROL_PORT)]
+    pub snapserver_control_port: u16,
+    /// Do not read track metadata from the Snapcast server.
+    #[arg(long, env = "SH_DISABLE_METADATA")]
+    pub disable_metadata: bool,
     /// Client name reported to the Snapcast server.
     #[arg(long, env = "SH_CLIENT_NAME", default_value = "snapcast-heos")]
     pub client_name: String,
@@ -85,6 +96,21 @@ pub struct Config {
     #[arg(long, env = "SH_STREAM_URL")]
     pub stream_url: Option<Url>,
 
+    /// Play the stream over UPnP, so that the HEOS player shows the current track.
+    ///
+    /// Every track is played as a stream of its own, and the player switches to the next one
+    /// without a gap. With `false`, the stream is started with the HEOS CLI, and the player shows
+    /// `Url Stream`.
+    #[arg(
+        long,
+        env = "SH_UPNP_STREAM",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = BoolishValueParser::new(),
+        value_name = "BOOL"
+    )]
+    pub upnp_stream: bool,
+
     /// Apply the volume and mute state set in Snapcast to the HEOS player.
     #[arg(long, env = "SH_SYNC_VOLUME")]
     pub sync_volume: bool,
@@ -100,6 +126,16 @@ pub struct Config {
         value_parser = clap::value_parser!(u16).range(1..=100)
     )]
     pub sync_volume_max: u16,
+}
+
+impl Config {
+    /// How the bridge's client is found in the status of the Snapcast server.
+    pub fn client_match(&self) -> ClientMatch {
+        match &self.host_id {
+            Some(id) => ClientMatch::Id(id.clone()),
+            None => ClientMatch::Name(self.client_name.clone()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -140,11 +176,48 @@ mod tests {
             .expect("minimal arguments should parse");
         assert_eq!(config.snapserver_host, "snap");
         assert_eq!(config.snapserver_port, DEFAULT_SNAPSERVER_PORT);
+        assert_eq!(config.snapserver_control_port, DEFAULT_CONTROL_PORT);
+        assert!(!config.disable_metadata);
+        assert_eq!(
+            config.client_match(),
+            ClientMatch::Name("snapcast-heos".into())
+        );
         assert_eq!(config.listen, "0.0.0.0:8080".parse().unwrap());
         assert!(config.heos_host.is_none());
         assert!(config.stream_url.is_none());
         assert!(!config.sync_volume);
         assert_eq!(config.sync_volume_max, 100);
+        assert!(config.upnp_stream);
+    }
+
+    #[test]
+    fn upnp_stream_can_be_turned_off() {
+        let parse = |value| {
+            Config::try_parse_from([
+                "snapcast-heos",
+                "--snapserver-host",
+                "snap",
+                "--upnp-stream",
+                value,
+            ])
+        };
+        assert!(!parse("false").unwrap().upnp_stream);
+        assert!(!parse("0").unwrap().upnp_stream);
+        assert!(parse("true").unwrap().upnp_stream);
+        assert!(parse("maybe").is_err());
+    }
+
+    #[test]
+    fn client_is_matched_by_host_id_if_set() {
+        let config = Config::try_parse_from([
+            "snapcast-heos",
+            "--snapserver-host",
+            "snap",
+            "--host-id",
+            "living-room",
+        ])
+        .unwrap();
+        assert_eq!(config.client_match(), ClientMatch::Id("living-room".into()));
     }
 
     #[test]
