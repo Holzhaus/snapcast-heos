@@ -92,6 +92,11 @@ impl Renderer {
         self.call("Play", &[("Speed", "1")]).await
     }
 
+    /// Stop playback.
+    pub async fn stop(&self) -> anyhow::Result<()> {
+        self.call("Stop", &[]).await
+    }
+
     /// Call an action of the AVTransport service.
     async fn call(&self, action: &str, args: &[(&str, &str)]) -> anyhow::Result<()> {
         let args: String = std::iter::once(("InstanceID", "0"))
@@ -374,6 +379,7 @@ mod tests {
             ok("<s:Envelope/>"),
             ok("<s:Envelope/>"),
             ok("<s:Envelope/>"),
+            ok("<s:Envelope/>"),
         ])
         .await;
         let renderer = Renderer::connect(addr, TIMEOUT).await.unwrap();
@@ -381,6 +387,7 @@ mod tests {
         renderer.set_uri(&url, &metadata()).await.unwrap();
         renderer.play().await.unwrap();
         renderer.set_next_uri(&url, &metadata()).await.unwrap();
+        renderer.stop().await.unwrap();
 
         let requests = server.await.unwrap();
         assert!(requests[0].starts_with(&format!("GET {DESCRIPTION_PATH} HTTP/1.1\r\n")));
@@ -405,6 +412,12 @@ mod tests {
             requests[3].contains("<NextURI>http://192.0.2.2:8080/stream.wav?track=1</NextURI>"),
             "{}",
             requests[3]
+        );
+        let stop = &requests[4];
+        assert!(stop.contains("#Stop\""), "{stop}");
+        assert!(
+            stop.contains("<InstanceID>0</InstanceID></u:Stop>"),
+            "{stop}"
         );
     }
 

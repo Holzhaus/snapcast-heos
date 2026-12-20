@@ -111,7 +111,9 @@ pub struct Config {
     )]
     pub upnp_stream: bool,
 
-    /// Apply the volume and mute state set in Snapcast to the HEOS player.
+    /// Apply the volume set in Snapcast to the HEOS player.
+    ///
+    /// Muting the client stops playback in any case.
     #[arg(long, env = "SH_SYNC_VOLUME")]
     pub sync_volume: bool,
 
