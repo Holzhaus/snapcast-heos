@@ -5,12 +5,13 @@ Play a [Snapcast](https://github.com/badaix/snapcast) stream on a Denon or Maran
 
 HEOS players can't run a Snapcast client, but they can play audio from a URL. `snapcast-heos`
 connects to your Snapcast server as a regular client, serves the audio as a WAV stream over HTTP
-and tells the HEOS player to play it:
+and tells the HEOS player to play it, together with the title of the current track:
 
 ```text
 Snapcast server ──► snapcast-heos ──► http://<bridge>:8080/stream.wav ──► HEOS player
                           │                                                    ▲
-                          └──────────── HEOS CLI (play, volume) ───────────────┘
+                          ├──────────── UPnP (play, track metadata) ───────────┤
+                          └──────────── HEOS CLI (volume) ─────────────────────┘
 ```
 
 Playback starts whenever audio starts on the Snapcast side: when the bridge starts, after a
@@ -108,6 +109,7 @@ creates for other services in the namespace, such as `SNAPSERVER_PORT` for a ser
 | `SH_HEOS_PLAYER` | `--heos-player` | the only player | Name or player ID of the HEOS player. Required if the system has more than one player. |
 | `SH_LISTEN` | `--listen` | `0.0.0.0:8080` | Address of the HTTP stream server. |
 | `SH_STREAM_URL` | `--stream-url` | derived | URL under which the HEOS player can reach the stream. Defaults to the local address used to reach the HEOS device. |
+| `SH_UPNP_STREAM` | `--upnp-stream` | `true` | Play the stream over UPnP, so that the HEOS player shows the current track. With `false`, the stream is started with the HEOS CLI and the player shows `Url Stream`. |
 | `SH_SYNC_VOLUME` | `--sync-volume` | `false` | Apply the Snapcast volume and mute state to the HEOS player. |
 | `SH_SYNC_VOLUME_MAX` | `--sync-volume-max` | `100` | HEOS volume in percent that a Snapcast volume of 100% is mapped to. Lower Snapcast volumes are scaled accordingly. |
 | `RUST_LOG` | | `info` | Log level, for example `debug` or `snapcast_heos=debug`. |
@@ -120,18 +122,20 @@ creates for other services in the namespace, such as `SNAPSERVER_PORT` for a ser
 
 ## Track metadata
 
-The bridge reads the title and artist of the current track from the JSON-RPC control interface of
-the Snapcast server (TCP port `1705`) and sends them in the audio stream as ICY metadata, the way
-internet radio stations do. The name of the Snapcast stream is sent as the station name. Players
-only receive the metadata if they ask for it.
+The bridge reads the title, artist and album of the current track from the JSON-RPC control
+interface of the Snapcast server (TCP port `1705`). To find its own client, it looks for the client
+ID `SH_HOST_ID`, or for the client name `SH_CLIENT_NAME` if no host ID is set. If the control
+interface is unreachable, the bridge logs a warning and keeps playing without metadata.
 
-To find its own client, the bridge looks for the client ID `SH_HOST_ID`, or for the client name
-`SH_CLIENT_NAME` if no host ID is set. If the control interface is unreachable, the bridge logs a
-warning and keeps playing without metadata.
+By default, the bridge plays the stream through the UPnP media renderer of the HEOS device (TCP
+port `60006` on the device of the selected player), which shows the metadata sent along with the
+stream URL. Each track is played as a stream of its own: when the track changes, the bridge
+announces the next stream with the new metadata, and the player switches to it without a gap. The
+name of the Snapcast stream is shown if a track has no title or album.
 
-> [!NOTE]
-> It is not yet confirmed which HEOS players show ICY metadata in a WAV stream. Players that
-> don't support it show `Url Stream` instead of the title.
+With `SH_UPNP_STREAM=false`, the bridge starts the stream with the HEOS CLI instead. HEOS then
+shows `Url Stream` as title, artist and album: the CLI has no way to name a stream, and HEOS
+ignores the ICY metadata that the bridge sends to players that ask for it.
 
 ## Building
 

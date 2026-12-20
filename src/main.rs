@@ -69,7 +69,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(address = %config.listen, "Serving audio stream");
 
     let (events_tx, events_rx) = mpsc::channel(EVENT_BUFFER);
-    let connector = HeosConnector::new(config.heos_host, config.heos_player.clone());
+    let connector =
+        HeosConnector::new(config.heos_host, config.heos_player.clone()).upnp(config.upnp_stream);
     let bridge = Bridge::new(
         connector,
         audio.clone(),
@@ -77,7 +78,8 @@ async fn main() -> anyhow::Result<()> {
         config.listen.port(),
     )
     .sync_volume(config.sync_volume)
-    .max_volume(config.sync_volume_max);
+    .max_volume(config.sync_volume_max)
+    .tracks(config.upnp_stream);
 
     let result = tokio::try_join!(
         async {

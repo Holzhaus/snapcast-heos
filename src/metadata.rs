@@ -158,17 +158,25 @@ fn find_metadata(server: &Value, client: &ClientMatch) -> Option<Metadata> {
         .as_array()?
         .iter()
         .find(|stream| stream["id"] == stream_id)?;
+    let metadata = &stream["properties"]["metadata"];
     Some(Metadata {
         station: Some(stream_id.to_owned()),
-        title: track_title(&stream["properties"]["metadata"]),
+        title: text(&metadata["title"]),
+        artist: artists(&metadata["artist"]),
+        album: text(&metadata["album"]),
     })
 }
 
-/// Title of a track in the form `Artist - Title`, from Snapcast's stream metadata.
-fn track_title(metadata: &Value) -> String {
-    let text = |value: &Value| value.as_str().map(str::trim).unwrap_or_default().to_owned();
-    // MPRIS metadata has a list of artists, but some streams set a single string.
-    let artist = match &metadata["artist"] {
+/// Trimmed text of a string value, or an empty string.
+fn text(value: &Value) -> String {
+    value.as_str().map(str::trim).unwrap_or_default().to_owned()
+}
+
+/// Artists of a track, separated by commas.
+///
+/// MPRIS metadata has a list of artists, but some streams set a single string.
+fn artists(value: &Value) -> String {
+    match value {
         Value::Array(artists) => artists
             .iter()
             .map(text)
@@ -176,12 +184,6 @@ fn track_title(metadata: &Value) -> String {
             .collect::<Vec<_>>()
             .join(", "),
         other => text(other),
-    };
-    let title = text(&metadata["title"]);
-    match (artist.is_empty(), title.is_empty()) {
-        (false, false) => format!("{artist} - {title}"),
-        (false, true) => artist,
-        (true, _) => title,
     }
 }
 
@@ -220,7 +222,9 @@ mod tests {
     fn metadata_of_the_client_group_stream() {
         let expected = Metadata {
             station: Some("Spotify".into()),
-            title: "Artist A, Artist B - Song".into(),
+            title: "Song".into(),
+            artist: "Artist A, Artist B".into(),
+            album: "Album".into(),
         };
         let by_id = find_metadata(&status(), &ClientMatch::Id("heos".into()));
         assert_eq!(by_id.as_ref(), Some(&expected));
@@ -239,15 +243,10 @@ mod tests {
     }
 
     #[test]
-    fn track_title_variants() {
-        assert_eq!(track_title(&json!({"artist": "A", "title": "T"})), "A - T");
-        assert_eq!(
-            track_title(&json!({"artist": ["A", " "], "title": ""})),
-            "A"
-        );
-        assert_eq!(track_title(&json!({"title": "T"})), "T");
-        assert_eq!(track_title(&json!({})), "");
-        assert_eq!(track_title(&Value::Null), "");
+    fn artist_variants() {
+        assert_eq!(artists(&json!("A")), "A");
+        assert_eq!(artists(&json!(["A", " ", " B "])), "A, B");
+        assert_eq!(artists(&Value::Null), "");
     }
 
     #[tokio::test]
@@ -292,7 +291,7 @@ mod tests {
         ));
         tokio::time::timeout(Duration::from_secs(5), async {
             metadata
-                .wait_for(|m| m.title == "Artist A, Artist B - Next Song")
+                .wait_for(|m| m.stream_title() == "Artist A, Artist B - Next Song")
                 .await
                 .unwrap();
         })

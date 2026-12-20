@@ -16,6 +16,7 @@
 
 mod discovery;
 mod protocol;
+mod upnp;
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -26,6 +27,9 @@ use serde_json::Value;
 use url::Url;
 
 use protocol::{Command, Connection, unescape};
+use upnp::Renderer;
+
+use crate::stream::Metadata;
 
 /// TCP port of the HEOS CLI.
 const HEOS_PORT: u16 = 1255;
@@ -44,8 +48,21 @@ pub trait Player: Send {
     /// IP address of the HEOS device this player is controlled through.
     fn device_ip(&self) -> IpAddr;
 
-    /// Play the stream at `url`.
-    fn play_url(&mut self, url: &Url) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Play the stream at `url`, showing `metadata` if the player supports it.
+    fn play(
+        &mut self,
+        url: &Url,
+        metadata: &Metadata,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Play the stream at `url` with `metadata` once the current stream ends.
+    ///
+    /// Does nothing if the player shows no metadata.
+    fn play_next(
+        &mut self,
+        url: &Url,
+        metadata: &Metadata,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
     /// Set the volume in percent and the mute state.
     fn set_volume(
@@ -70,18 +87,16 @@ pub struct HeosPlayer {
     connection: Connection,
     device_ip: IpAddr,
     id: i64,
+    /// Media renderer of the player's device, to play streams with metadata.
+    renderer: Option<Renderer>,
 }
 
-impl Player for HeosPlayer {
-    fn device_ip(&self) -> IpAddr {
-        self.device_ip
-    }
-
-    /// Play the stream at `url`, replacing the queue of the player.
+impl HeosPlayer {
+    /// Play the stream at `url` over the HEOS CLI, replacing the queue of the player.
     ///
     /// HEOS devices append streams to the queue, so the stream would only start after the queued
     /// tracks.
-    async fn play_url(&mut self, url: &Url) -> anyhow::Result<()> {
+    async fn play_stream(&mut self, url: &Url) -> anyhow::Result<()> {
         let command = Command::new("player/clear_queue").param("pid", self.id);
         self.connection
             .send(&command)
@@ -95,6 +110,32 @@ impl Player for HeosPlayer {
             .await
             .context("Failed to play stream")?;
         Ok(())
+    }
+}
+
+impl Player for HeosPlayer {
+    fn device_ip(&self) -> IpAddr {
+        self.device_ip
+    }
+
+    /// Play the stream at `url`.
+    ///
+    /// Over UPnP, the player shows `metadata`. Over the HEOS CLI, it shows `Url Stream`.
+    async fn play(&mut self, url: &Url, metadata: &Metadata) -> anyhow::Result<()> {
+        match &self.renderer {
+            Some(renderer) => {
+                renderer.set_uri(url, metadata).await?;
+                renderer.play().await
+            }
+            None => self.play_stream(url).await,
+        }
+    }
+
+    async fn play_next(&mut self, url: &Url, metadata: &Metadata) -> anyhow::Result<()> {
+        match &self.renderer {
+            Some(renderer) => renderer.set_next_uri(url, metadata).await,
+            None => Ok(()),
+        }
     }
 
     async fn set_volume(&mut self, percent: u16, muted: bool) -> anyhow::Result<()> {
@@ -122,6 +163,8 @@ pub struct HeosConnector {
     host: Option<IpAddr>,
     port: u16,
     player: Option<String>,
+    /// Port of the UPnP server of the player's device, if streams are played over UPnP.
+    upnp_port: Option<u16>,
 }
 
 impl HeosConnector {
@@ -134,7 +177,16 @@ impl HeosConnector {
             host,
             port: HEOS_PORT,
             player,
+            upnp_port: None,
         }
+    }
+
+    /// Play streams over the UPnP media renderer of the player's device, which shows track
+    /// metadata, instead of over the HEOS CLI.
+    #[must_use]
+    pub fn upnp(mut self, enabled: bool) -> Self {
+        self.upnp_port = enabled.then_some(upnp::PORT);
+        self
     }
 
     /// IP address of the configured HEOS device, or of a discovered one.
@@ -167,10 +219,22 @@ impl Connector for HeosConnector {
         let players = parse_players(&response.payload)?;
         let player = select_player(&players, self.player.as_deref())?;
         tracing::info!(name = %player.name, id = player.id, "Using HEOS player");
+        let renderer = match self.upnp_port {
+            Some(port) => {
+                // The player may belong to another device than the one controlled.
+                let ip = player.ip.unwrap_or(device_ip);
+                let renderer = Renderer::connect(SocketAddr::new(ip, port), COMMAND_TIMEOUT)
+                    .await
+                    .with_context(|| format!("Failed to use UPnP on the HEOS device at {ip}"))?;
+                Some(renderer)
+            }
+            None => None,
+        };
         Ok(HeosPlayer {
             id: player.id,
             connection,
             device_ip,
+            renderer,
         })
     }
 }
@@ -180,6 +244,8 @@ impl Connector for HeosConnector {
 struct PlayerInfo {
     name: String,
     id: i64,
+    /// IP address of the player's device.
+    ip: Option<IpAddr>,
 }
 
 /// Parse the payload of `player/get_players`.
@@ -195,6 +261,7 @@ fn parse_players(payload: &Value) -> anyhow::Result<Vec<PlayerInfo>> {
                 id: player["pid"]
                     .as_i64()
                     .with_context(|| format!("HEOS player without ID: {player}"))?,
+                ip: player["ip"].as_str().and_then(|ip| ip.parse().ok()),
             })
         })
         .collect()
@@ -263,6 +330,7 @@ mod tests {
         PlayerInfo {
             name: name.into(),
             id,
+            ip: None,
         }
     }
 
@@ -272,9 +340,13 @@ mod tests {
             {"name": "Kitchen", "pid": 1, "model": "HEOS Drive", "ip": "192.0.2.1"},
             {"name": "Tom %26 Jerry", "pid": -2},
         ]);
+        let kitchen = PlayerInfo {
+            ip: Some("192.0.2.1".parse().unwrap()),
+            ..player("Kitchen", 1)
+        };
         assert_eq!(
             parse_players(&payload).unwrap(),
-            [player("Kitchen", 1), player("Tom & Jerry", -2)]
+            [kitchen, player("Tom & Jerry", -2)]
         );
         assert!(parse_players(&serde_json::json!([{"name": "No ID"}])).is_err());
         assert!(parse_players(&Value::Null).is_err());
@@ -383,7 +455,9 @@ mod tests {
         let mut player = connector.connect().await.unwrap();
         assert_eq!(player.device_ip(), addr.ip());
         let url = Url::parse("http://192.0.2.1:8080/stream.wav").unwrap();
-        player.play_url(&url).await.unwrap();
+        player.play(&url, &Metadata::default()).await.unwrap();
+        // Without UPnP, there is no next stream to announce.
+        player.play_next(&url, &Metadata::default()).await.unwrap();
         player.set_volume(20, true).await.unwrap();
         drop(player);
         assert_eq!(
@@ -412,7 +486,7 @@ mod tests {
         };
         let mut player = connector.connect().await.unwrap();
         let url = Url::parse("http://192.0.2.1:8080/stream.wav").unwrap();
-        let err = player.play_url(&url).await.unwrap_err();
+        let err = player.play(&url, &Metadata::default()).await.unwrap_err();
         assert!(format!("{err:#}").contains("ID Not Valid"), "{err:#}");
     }
 

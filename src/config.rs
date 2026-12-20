@@ -17,6 +17,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use clap::Parser;
+use clap::builder::BoolishValueParser;
 use url::Url;
 
 use crate::metadata::{ClientMatch, DEFAULT_CONTROL_PORT};
@@ -95,6 +96,21 @@ pub struct Config {
     #[arg(long, env = "SH_STREAM_URL")]
     pub stream_url: Option<Url>,
 
+    /// Play the stream over UPnP, so that the HEOS player shows the current track.
+    ///
+    /// Every track is played as a stream of its own, and the player switches to the next one
+    /// without a gap. With `false`, the stream is started with the HEOS CLI, and the player shows
+    /// `Url Stream`.
+    #[arg(
+        long,
+        env = "SH_UPNP_STREAM",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = BoolishValueParser::new(),
+        value_name = "BOOL"
+    )]
+    pub upnp_stream: bool,
+
     /// Apply the volume and mute state set in Snapcast to the HEOS player.
     #[arg(long, env = "SH_SYNC_VOLUME")]
     pub sync_volume: bool,
@@ -171,6 +187,24 @@ mod tests {
         assert!(config.stream_url.is_none());
         assert!(!config.sync_volume);
         assert_eq!(config.sync_volume_max, 100);
+        assert!(config.upnp_stream);
+    }
+
+    #[test]
+    fn upnp_stream_can_be_turned_off() {
+        let parse = |value| {
+            Config::try_parse_from([
+                "snapcast-heos",
+                "--snapserver-host",
+                "snap",
+                "--upnp-stream",
+                value,
+            ])
+        };
+        assert!(!parse("false").unwrap().upnp_stream);
+        assert!(!parse("0").unwrap().upnp_stream);
+        assert!(parse("true").unwrap().upnp_stream);
+        assert!(parse("maybe").is_err());
     }
 
     #[test]
