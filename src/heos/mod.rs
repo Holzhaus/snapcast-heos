@@ -14,20 +14,18 @@
 
 //! Control of a HEOS player.
 
+mod discovery;
+mod protocol;
+
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use heos::channel::{Channel, TcpChannel};
-use heos::command::player::{GetPlayers, SetMute, SetVolume};
-use heos::data::common::{MuteState, Volume};
-use heos::data::player::{PlayerId, PlayerInfo};
-use heos::{AdHoc, HeosConnection};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-use tokio_stream::StreamExt;
+use serde_json::Value;
 use url::Url;
+
+use protocol::{Command, Connection, unescape};
 
 /// TCP port of the HEOS CLI.
 const HEOS_PORT: u16 = 1255;
@@ -40,21 +38,6 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Commands sent on a connection that broke, for example because the device restarted, are
 /// never answered.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Await `future` for at most [`COMMAND_TIMEOUT`], adding `failure` as context to errors.
-async fn timed<T, E>(
-    failure: impl Into<String>,
-    future: impl Future<Output = Result<T, E>>,
-) -> anyhow::Result<T>
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    let failure = failure.into();
-    match tokio::time::timeout(COMMAND_TIMEOUT, future).await {
-        Ok(result) => result.context(failure),
-        Err(_) => bail!("{failure}: no answer within {COMMAND_TIMEOUT:?}"),
-    }
-}
 
 /// A player that can play the audio stream.
 pub trait Player: Send {
@@ -82,37 +65,45 @@ pub trait Connector: Send + Sync {
 }
 
 /// A player of a HEOS system.
+#[derive(Debug)]
 pub struct HeosPlayer {
-    connection: HeosConnection<AdHoc>,
-    device: SocketAddr,
-    id: PlayerId,
+    connection: Connection,
+    device_ip: IpAddr,
+    id: i64,
 }
 
 impl Player for HeosPlayer {
     fn device_ip(&self) -> IpAddr {
-        self.device.ip()
+        self.device_ip
     }
 
     async fn play_url(&mut self, url: &Url) -> anyhow::Result<()> {
-        match tokio::time::timeout(COMMAND_TIMEOUT, play_stream(self.device, self.id, url)).await {
-            Ok(result) => result.context("Failed to play stream"),
-            Err(_) => bail!("Failed to play stream: no answer within {COMMAND_TIMEOUT:?}"),
-        }
+        let command = Command::new("browse/play_stream")
+            .param("pid", self.id)
+            .url(url);
+        self.connection
+            .send(&command)
+            .await
+            .context("Failed to play stream")?;
+        Ok(())
     }
 
     async fn set_volume(&mut self, percent: u16, muted: bool) -> anyhow::Result<()> {
-        let level = Volume::new(percent.min(Volume::MAX))?;
-        let command = SetVolume {
-            player_id: self.id,
-            level,
-        };
-        timed("Failed to set volume", self.connection.command(command)).await?;
-        let state = if muted { MuteState::On } else { MuteState::Off };
-        let command = SetMute {
-            player_id: self.id,
-            state,
-        };
-        timed("Failed to set mute state", self.connection.command(command)).await
+        let command = Command::new("player/set_volume")
+            .param("pid", self.id)
+            .param("level", percent.min(100));
+        self.connection
+            .send(&command)
+            .await
+            .context("Failed to set volume")?;
+        let command = Command::new("player/set_mute")
+            .param("pid", self.id)
+            .param("state", if muted { "on" } else { "off" });
+        self.connection
+            .send(&command)
+            .await
+            .context("Failed to set mute state")?;
+        Ok(())
     }
 }
 
@@ -137,37 +128,17 @@ impl HeosConnector {
         }
     }
 
-    /// Connect to the configured HEOS device or discover one.
-    async fn connect_device(&self) -> anyhow::Result<(HeosConnection<AdHoc>, IpAddr)> {
+    /// IP address of the configured HEOS device, or of a discovered one.
+    async fn device_ip(&self) -> anyhow::Result<IpAddr> {
         if let Some(ip) = self.host {
-            let channel = timed(
-                format!("Failed to connect to HEOS device at {ip}"),
-                Channel::new(TcpChannel::new(SocketAddr::new(ip, self.port))),
-            )
-            .await?;
-            let connection = timed(
-                "Failed to initialize HEOS connection",
-                HeosConnection::from_channel(channel),
-            )
-            .await?;
-            return Ok((connection, ip));
+            return Ok(ip);
         }
-
         tracing::info!("Searching for HEOS devices");
-        let device = HeosConnection::scan(DISCOVERY_TIMEOUT)
+        let ip = discovery::discover(discovery::SSDP_ADDR, DISCOVERY_TIMEOUT)
             .await
-            .context("HEOS device discovery failed")?
-            .next()
-            .await
-            .context("No HEOS device found")?;
-        let ip = device.ip();
+            .context("HEOS device discovery failed")?;
         tracing::info!(%ip, "Found HEOS device");
-        let connection = timed(
-            format!("Failed to connect to HEOS device at {ip}"),
-            device.connect(),
-        )
-        .await?;
-        Ok((connection, ip))
+        Ok(ip)
     }
 }
 
@@ -175,55 +146,49 @@ impl Connector for HeosConnector {
     type Player = HeosPlayer;
 
     async fn connect(&self) -> anyhow::Result<HeosPlayer> {
-        let (connection, device_ip) = self.connect_device().await?;
-        let players = timed(
-            "Failed to list HEOS players",
-            connection.command(GetPlayers::default()),
-        )
-        .await?;
+        let device_ip = self.device_ip().await?;
+        let mut connection =
+            Connection::connect(SocketAddr::new(device_ip, self.port), COMMAND_TIMEOUT)
+                .await
+                .with_context(|| format!("Failed to connect to HEOS device at {device_ip}"))?;
+        let response = connection
+            .send(&Command::new("player/get_players"))
+            .await
+            .context("Failed to list HEOS players")?;
+        let players = parse_players(&response.payload)?;
         let player = select_player(&players, self.player.as_deref())?;
-        tracing::info!(name = %player.name, id = %player.player_id, "Using HEOS player");
+        tracing::info!(name = %player.name, id = player.id, "Using HEOS player");
         Ok(HeosPlayer {
-            id: player.player_id,
+            id: player.id,
             connection,
-            device: SocketAddr::new(device_ip, self.port),
+            device_ip,
         })
     }
 }
 
-/// Play the stream at `url` on `player`, sending the command over its own connection to `device`.
-///
-/// HEOS devices take everything after `url=` as the URL, so it has to be the last parameter. The
-/// heos crate orders parameters randomly and appends a `SEQUENCE` parameter, which then became
-/// part of the URL that the player requested.
-async fn play_stream(device: SocketAddr, player: PlayerId, url: &Url) -> anyhow::Result<()> {
-    let mut conn = TcpStream::connect(device)
-        .await
-        .with_context(|| format!("Failed to connect to HEOS device at {device}"))?;
-    let (reader, mut writer) = conn.split();
-    let command = format!("heos://browse/play_stream?pid={player}&url={url}\r\n");
-    writer.write_all(command.as_bytes()).await?;
+/// A player as listed by `player/get_players`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlayerInfo {
+    name: String,
+    id: i64,
+}
 
-    let mut lines = BufReader::new(reader).lines();
-    while let Some(line) = lines.next_line().await? {
-        let response: serde_json::Value =
-            serde_json::from_str(&line).with_context(|| format!("Invalid response: {line}"))?;
-        let heos = &response["heos"];
-        // Change events may arrive before the response.
-        if heos["command"] != "browse/play_stream" {
-            continue;
-        }
-        let message = heos["message"].as_str().unwrap_or_default();
-        // Some commands are acknowledged first and answered when they are done.
-        if message.contains("command under process") {
-            continue;
-        }
-        if heos["result"] == "success" {
-            return Ok(());
-        }
-        bail!("HEOS device refused to play the stream: {message}");
-    }
-    bail!("HEOS device closed the connection without answering")
+/// Parse the payload of `player/get_players`.
+fn parse_players(payload: &Value) -> anyhow::Result<Vec<PlayerInfo>> {
+    let players = payload
+        .as_array()
+        .with_context(|| format!("Invalid list of HEOS players: {payload}"))?;
+    players
+        .iter()
+        .map(|player| {
+            Ok(PlayerInfo {
+                name: unescape(player["name"].as_str().unwrap_or_default()),
+                id: player["pid"]
+                    .as_i64()
+                    .with_context(|| format!("HEOS player without ID: {player}"))?,
+            })
+        })
+        .collect()
 }
 
 /// Select the player matching `selector` (a name or a player ID).
@@ -236,7 +201,7 @@ fn select_player<'a>(
     let names = || {
         players
             .iter()
-            .map(|player| format!("{} (pid {})", player.name, player.player_id))
+            .map(|player| format!("{} (pid {})", player.name, player.id))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -254,7 +219,7 @@ fn select_player<'a>(
 
     players
         .iter()
-        .find(|player| player.player_id.to_string() == selector)
+        .find(|player| player.id.to_string() == selector)
         .or_else(|| {
             players
                 .iter()
@@ -285,17 +250,25 @@ pub fn local_ip_towards(remote: IpAddr) -> std::io::Result<IpAddr> {
 mod tests {
     use super::*;
 
-    fn player(name: &str, pid: i64) -> PlayerInfo {
-        serde_json::from_value(serde_json::json!({
-            "name": name,
-            "pid": pid,
-            "model": "HEOS Drive",
-            "version": "1.0",
-            "ip": "192.0.2.1",
-            "network": "wired",
-            "lineout": 1,
-        }))
-        .expect("player info should deserialize")
+    fn player(name: &str, id: i64) -> PlayerInfo {
+        PlayerInfo {
+            name: name.into(),
+            id,
+        }
+    }
+
+    #[test]
+    fn players_are_parsed() {
+        let payload = serde_json::json!([
+            {"name": "Kitchen", "pid": 1, "model": "HEOS Drive", "ip": "192.0.2.1"},
+            {"name": "Tom %26 Jerry", "pid": -2},
+        ]);
+        assert_eq!(
+            parse_players(&payload).unwrap(),
+            [player("Kitchen", 1), player("Tom & Jerry", -2)]
+        );
+        assert!(parse_players(&serde_json::json!([{"name": "No ID"}])).is_err());
+        assert!(parse_players(&Value::Null).is_err());
     }
 
     #[test]
@@ -353,65 +326,82 @@ mod tests {
             port: addr.port(),
             ..HeosConnector::new(Some(addr.ip()), None)
         };
-        let err = connector
-            .connect()
-            .await
-            .err()
-            .expect("connect should fail");
-        assert!(err.to_string().contains("no answer"), "{err:#}");
+        let err = connector.connect().await.expect_err("connect should fail");
+        assert!(format!("{err:#}").contains("no answer"), "{err:#}");
     }
 
-    /// Start a fake HEOS device that answers one command with `responses` and returns the
-    /// command it received.
+    /// Start a fake HEOS device that answers each command with the next response, and returns
+    /// the received commands when the connection closes.
     async fn fake_device(
         responses: &'static [&'static str],
-    ) -> (SocketAddr, tokio::task::JoinHandle<String>) {
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            let (mut conn, _) = listener.accept().await.unwrap();
-            let (reader, mut writer) = conn.split();
-            let mut command = String::new();
-            BufReader::new(reader)
-                .read_line(&mut command)
-                .await
-                .unwrap();
+            let (conn, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = conn.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut received = Vec::new();
             for response in responses {
+                let Some(line) = lines.next_line().await.unwrap() else {
+                    break;
+                };
+                received.push(line);
                 writer.write_all(response.as_bytes()).await.unwrap();
                 writer.write_all(b"\r\n").await.unwrap();
             }
-            command
+            received
         });
         (addr, task)
     }
 
     #[tokio::test]
-    async fn play_stream_puts_url_last() {
+    async fn player_is_controlled_over_one_connection() {
         let (addr, device) = fake_device(&[
-            r#"{"heos": {"command": "event/players_changed", "message": ""}}"#,
-            r#"{"heos": {"command": "browse/play_stream", "result": "success", "message": "command under process&pid=42"}}"#,
-            r#"{"heos": {"command": "browse/play_stream", "result": "success", "message": "pid=42&url=x"}}"#,
+            r#"{"heos": {"command": "player/get_players", "result": "success", "message": ""}, "payload": [{"name": "Kitchen", "pid": 1}, {"name": "Living Room", "pid": -42}]}"#,
+            r#"{"heos": {"command": "browse/play_stream", "result": "success", "message": "pid=-42&url=x"}}"#,
+            r#"{"heos": {"command": "player/set_volume", "result": "success", "message": "pid=-42&level=20"}}"#,
+            r#"{"heos": {"command": "player/set_mute", "result": "success", "message": "pid=-42&state=on"}}"#,
         ])
         .await;
+        let connector = HeosConnector {
+            port: addr.port(),
+            ..HeosConnector::new(Some(addr.ip()), Some("Living Room".into()))
+        };
+        let mut player = connector.connect().await.unwrap();
+        assert_eq!(player.device_ip(), addr.ip());
         let url = Url::parse("http://192.0.2.1:8080/stream.wav").unwrap();
-        play_stream(addr, PlayerId::from(-42), &url).await.unwrap();
+        player.play_url(&url).await.unwrap();
+        player.set_volume(20, true).await.unwrap();
+        drop(player);
         assert_eq!(
             device.await.unwrap(),
-            "heos://browse/play_stream?pid=-42&url=http://192.0.2.1:8080/stream.wav\r\n"
+            [
+                "heos://player/get_players",
+                "heos://browse/play_stream?pid=-42&url=http://192.0.2.1:8080/stream.wav",
+                "heos://player/set_volume?pid=-42&level=20",
+                "heos://player/set_mute?pid=-42&state=on",
+            ]
         );
     }
 
     #[tokio::test]
-    async fn play_stream_reports_failure() {
+    async fn refused_stream_is_reported() {
         let (addr, _device) = fake_device(&[
+            r#"{"heos": {"command": "player/get_players", "result": "success", "message": ""}, "payload": [{"name": "Kitchen", "pid": 1}]}"#,
             r#"{"heos": {"command": "browse/play_stream", "result": "fail", "message": "eid=2&text=ID Not Valid"}}"#,
         ])
         .await;
+        let connector = HeosConnector {
+            port: addr.port(),
+            ..HeosConnector::new(Some(addr.ip()), None)
+        };
+        let mut player = connector.connect().await.unwrap();
         let url = Url::parse("http://192.0.2.1:8080/stream.wav").unwrap();
-        let err = play_stream(addr, PlayerId::from(1), &url)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("ID Not Valid"), "{err:#}");
+        let err = player.play_url(&url).await.unwrap_err();
+        assert!(format!("{err:#}").contains("ID Not Valid"), "{err:#}");
     }
 
     #[test]
