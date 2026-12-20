@@ -244,7 +244,7 @@ fn escape(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -253,7 +253,7 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Description with the services in the order of a HEOS device.
-    const DESCRIPTION: &str = "<root><device><serviceList>\
+    pub(in crate::heos) const DESCRIPTION: &str = "<root><device><serviceList>\
         <service><serviceType>urn:schemas-denon-com:service:ACT:1</serviceType>\
         <controlURL>/ACT/control</controlURL></service>\
         <service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>\
@@ -272,7 +272,7 @@ mod tests {
 
     /// Start a fake UPnP server that answers each connection with the next response and returns
     /// the requests it received.
-    async fn fake_server(
+    pub(in crate::heos) async fn fake_server(
         responses: Vec<String>,
     ) -> (SocketAddr, tokio::task::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -306,7 +306,7 @@ mod tests {
         (addr, task)
     }
 
-    fn ok(body: &str) -> String {
+    pub(in crate::heos) fn ok(body: &str) -> String {
         format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()

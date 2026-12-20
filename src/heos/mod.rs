@@ -100,11 +100,7 @@ impl HeosPlayer {
     /// HEOS devices append streams to the queue, so the stream would only start after the queued
     /// tracks.
     async fn play_stream(&mut self, url: &Url) -> anyhow::Result<()> {
-        let command = Command::new("player/clear_queue").param("pid", self.id);
-        self.connection
-            .send(&command)
-            .await
-            .context("Failed to clear queue")?;
+        self.clear_queue().await?;
         let command = Command::new("browse/play_stream")
             .param("pid", self.id)
             .url(url);
@@ -112,6 +108,18 @@ impl HeosPlayer {
             .send(&command)
             .await
             .context("Failed to play stream")?;
+        Ok(())
+    }
+}
+
+impl HeosPlayer {
+    /// Remove all tracks from the queue of the player.
+    async fn clear_queue(&mut self) -> anyhow::Result<()> {
+        let command = Command::new("player/clear_queue").param("pid", self.id);
+        self.connection
+            .send(&command)
+            .await
+            .context("Failed to clear queue")?;
         Ok(())
     }
 }
@@ -141,18 +149,23 @@ impl Player for HeosPlayer {
         }
     }
 
+    /// Stop playback and clear the queue.
+    ///
+    /// A stopped stream stays in the queue as `Url Stream`, which HEOS keeps showing as the
+    /// current track.
     async fn stop(&mut self) -> anyhow::Result<()> {
         if let Some(renderer) = &self.renderer {
-            return renderer.stop().await;
+            renderer.stop().await?;
+        } else {
+            let command = Command::new("player/set_play_state")
+                .param("pid", self.id)
+                .param("state", "stop");
+            self.connection
+                .send(&command)
+                .await
+                .context("Failed to stop playback")?;
         }
-        let command = Command::new("player/set_play_state")
-            .param("pid", self.id)
-            .param("state", "stop");
-        self.connection
-            .send(&command)
-            .await
-            .context("Failed to stop playback")?;
-        Ok(())
+        self.clear_queue().await
     }
 
     async fn set_volume(&mut self, percent: u16, muted: bool) -> anyhow::Result<()> {
@@ -464,6 +477,7 @@ mod tests {
             r#"{"heos": {"command": "player/set_volume", "result": "success", "message": "pid=-42&level=20"}}"#,
             r#"{"heos": {"command": "player/set_mute", "result": "success", "message": "pid=-42&state=on"}}"#,
             r#"{"heos": {"command": "player/set_play_state", "result": "success", "message": "pid=-42&state=stop"}}"#,
+            r#"{"heos": {"command": "player/clear_queue", "result": "success", "message": "pid=-42"}}"#,
         ])
         .await;
         let connector = HeosConnector {
@@ -488,8 +502,40 @@ mod tests {
                 "heos://player/set_volume?pid=-42&level=20",
                 "heos://player/set_mute?pid=-42&state=on",
                 "heos://player/set_play_state?pid=-42&state=stop",
+                "heos://player/clear_queue?pid=-42",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn upnp_player_is_stopped_over_upnp_and_queue_is_cleared() {
+        let (upnp_addr, upnp) = upnp::tests::fake_server(vec![
+            upnp::tests::ok(upnp::tests::DESCRIPTION),
+            upnp::tests::ok("<s:Envelope/>"),
+        ])
+        .await;
+        let (addr, device) = fake_device(&[
+            r#"{"heos": {"command": "player/get_players", "result": "success", "message": ""}, "payload": [{"name": "Kitchen", "pid": 1, "ip": "127.0.0.1"}]}"#,
+            r#"{"heos": {"command": "player/clear_queue", "result": "success", "message": "pid=1"}}"#,
+        ])
+        .await;
+        let connector = HeosConnector {
+            port: addr.port(),
+            upnp_port: Some(upnp_addr.port()),
+            ..HeosConnector::new(Some(addr.ip()), None)
+        };
+        let mut player = connector.connect().await.unwrap();
+        player.stop().await.unwrap();
+        drop(player);
+        assert_eq!(
+            device.await.unwrap(),
+            [
+                "heos://player/get_players",
+                "heos://player/clear_queue?pid=1",
+            ]
+        );
+        let requests = upnp.await.unwrap();
+        assert!(requests[1].contains("#Stop\""), "{}", requests[1]);
     }
 
     #[tokio::test]
