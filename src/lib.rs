@@ -18,6 +18,8 @@ pub mod bridge;
 pub mod config;
 pub mod health;
 pub mod heos;
+pub mod icy;
+pub mod metadata;
 pub mod snapcast;
 pub mod stream;
 pub mod wav;

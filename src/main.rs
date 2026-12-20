@@ -20,6 +20,7 @@ use snapcast_heos::bridge::Bridge;
 use snapcast_heos::config::Config;
 use snapcast_heos::health::{self, HealthCheck};
 use snapcast_heos::heos::HeosConnector;
+use snapcast_heos::metadata;
 use snapcast_heos::snapcast;
 use snapcast_heos::stream::{self, AudioStream};
 use tokio::net::TcpListener;
@@ -98,6 +99,19 @@ async fn main() -> anyhow::Result<()> {
             bridge
                 .run(events_rx, shutdown.clone().cancelled_owned())
                 .await;
+            Ok(())
+        },
+        async {
+            if !config.disable_metadata {
+                metadata::run(
+                    config.snapserver_host.clone(),
+                    config.snapserver_control_port,
+                    config.client_match(),
+                    audio.clone(),
+                    shutdown.clone().cancelled_owned(),
+                )
+                .await;
+            }
             Ok(())
         },
     );

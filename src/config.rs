@@ -19,6 +19,8 @@ use std::net::{IpAddr, SocketAddr};
 use clap::Parser;
 use url::Url;
 
+use crate::metadata::{ClientMatch, DEFAULT_CONTROL_PORT};
+
 /// Default Snapcast stream port.
 const DEFAULT_SNAPSERVER_PORT: u16 = 1704;
 
@@ -48,6 +50,14 @@ pub struct Config {
     #[arg(long, env = "SH_SNAPSERVER_PORT", default_value_t = DEFAULT_SNAPSERVER_PORT)]
     pub snapserver_port: u16,
 
+    /// Port of the JSON-RPC control interface of the Snapcast server.
+    ///
+    /// The bridge reads the title of the current track from it and passes it to the HEOS player.
+    #[arg(long, env = "SH_SNAPSERVER_CONTROL_PORT", default_value_t = DEFAULT_CONTROL_PORT)]
+    pub snapserver_control_port: u16,
+    /// Do not read track metadata from the Snapcast server.
+    #[arg(long, env = "SH_DISABLE_METADATA")]
+    pub disable_metadata: bool,
     /// Client name reported to the Snapcast server.
     #[arg(long, env = "SH_CLIENT_NAME", default_value = "snapcast-heos")]
     pub client_name: String,
@@ -102,6 +112,16 @@ pub struct Config {
     pub sync_volume_max: u16,
 }
 
+impl Config {
+    /// How the bridge's client is found in the status of the Snapcast server.
+    pub fn client_match(&self) -> ClientMatch {
+        match &self.host_id {
+            Some(id) => ClientMatch::Id(id.clone()),
+            None => ClientMatch::Name(self.client_name.clone()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,11 +160,30 @@ mod tests {
             .expect("minimal arguments should parse");
         assert_eq!(config.snapserver_host, "snap");
         assert_eq!(config.snapserver_port, DEFAULT_SNAPSERVER_PORT);
+        assert_eq!(config.snapserver_control_port, DEFAULT_CONTROL_PORT);
+        assert!(!config.disable_metadata);
+        assert_eq!(
+            config.client_match(),
+            ClientMatch::Name("snapcast-heos".into())
+        );
         assert_eq!(config.listen, "0.0.0.0:8080".parse().unwrap());
         assert!(config.heos_host.is_none());
         assert!(config.stream_url.is_none());
         assert!(!config.sync_volume);
         assert_eq!(config.sync_volume_max, 100);
+    }
+
+    #[test]
+    fn client_is_matched_by_host_id_if_set() {
+        let config = Config::try_parse_from([
+            "snapcast-heos",
+            "--snapserver-host",
+            "snap",
+            "--host-id",
+            "living-room",
+        ])
+        .unwrap();
+        assert_eq!(config.client_match(), ClientMatch::Id("living-room".into()));
     }
 
     #[test]

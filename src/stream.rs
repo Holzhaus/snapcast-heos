@@ -13,6 +13,8 @@
 // SPDX-License-Identifier: GPL-3.0
 
 //! HTTP server that serves the live audio as an endless WAV stream.
+//!
+//! Players that ask for it get the title of the current track as ICY metadata in the stream.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -20,16 +22,18 @@ use std::future::Future;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::header;
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use futures_util::stream;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::icy;
 use crate::wav::{self, Format};
 
 /// Path under which the audio stream is served.
@@ -40,6 +44,27 @@ pub const HEALTH_PATH: &str = "/healthz";
 
 /// Number of packets buffered for each listener before it starts losing audio.
 const BUFFER_PACKETS: usize = 512;
+
+/// Station name announced to players if the Snapcast stream is unknown.
+const DEFAULT_STATION: &str = "Snapcast";
+
+/// Request header with which players ask for ICY metadata.
+const ICY_METADATA: HeaderName = HeaderName::from_static("icy-metadata");
+
+/// Response header with the number of audio bytes between two metadata blocks.
+const ICY_METAINT: HeaderName = HeaderName::from_static("icy-metaint");
+
+/// Response header with the station name.
+const ICY_NAME: HeaderName = HeaderName::from_static("icy-name");
+
+/// Information about what is playing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Metadata {
+    /// Name of the Snapcast stream, shown as the station name.
+    pub station: Option<String>,
+    /// Title of the current track, such as `Artist - Title`. Empty if unknown.
+    pub title: String,
+}
 
 /// A piece of encoded audio together with its format.
 #[derive(Debug, Clone)]
@@ -52,6 +77,7 @@ struct Packet {
 #[derive(Debug, Clone)]
 pub struct AudioStream {
     tx: broadcast::Sender<Packet>,
+    metadata: watch::Sender<Metadata>,
     closed: CancellationToken,
 }
 
@@ -67,6 +93,7 @@ impl AudioStream {
         let (tx, _) = broadcast::channel(BUFFER_PACKETS);
         Self {
             tx,
+            metadata: watch::Sender::new(Metadata::default()),
             closed: CancellationToken::new(),
         }
     }
@@ -83,6 +110,18 @@ impl AudioStream {
         let _ = self.tx.send(Packet { format, data });
     }
 
+    /// Announce `metadata` to all listeners that asked for ICY metadata.
+    pub fn set_metadata(&self, metadata: Metadata) {
+        self.metadata.send_if_modified(|current| {
+            if *current == metadata {
+                return false;
+            }
+            tracing::info!(station = ?metadata.station, title = %metadata.title, "Now playing");
+            *current = metadata;
+            true
+        });
+    }
+
     /// End the streams of all listeners, and of those that connect later.
     ///
     /// The streams never end on their own, so the HTTP server cannot shut down gracefully
@@ -96,6 +135,12 @@ impl AudioStream {
         self.tx.receiver_count()
     }
 
+    /// Follow the metadata announced to listeners.
+    #[cfg(test)]
+    pub(crate) fn subscribe_metadata(&self) -> watch::Receiver<Metadata> {
+        self.metadata.subscribe()
+    }
+
     /// Register a listener that receives nothing, until it is dropped.
     #[cfg(test)]
     pub(crate) fn subscribe(&self) -> impl Sized {
@@ -105,16 +150,21 @@ impl AudioStream {
     /// Build the HTTP body for a new listener.
     ///
     /// The body starts with a WAV header for the format of the first packet and ends when the
-    /// format changes, since a WAV stream cannot switch formats.
-    fn body(&self) -> Body {
+    /// format changes, since a WAV stream cannot switch formats. With `icy`, metadata blocks are
+    /// inserted into the body.
+    fn body(&self, icy: Option<icy::Encoder>) -> Body {
         struct Listener {
             rx: broadcast::Receiver<Packet>,
+            metadata: watch::Receiver<Metadata>,
+            icy: Option<icy::Encoder>,
             closed: CancellationToken,
             format: Option<Format>,
         }
 
         let listener = Listener {
             rx: self.tx.subscribe(),
+            metadata: self.metadata.subscribe(),
+            icy,
             closed: self.closed.clone(),
             format: None,
         };
@@ -152,6 +202,10 @@ impl AudioStream {
                         return None;
                     }
                 };
+                let chunk = match &mut listener.icy {
+                    Some(encoder) => encoder.encode(&chunk, &listener.metadata.borrow().title),
+                    None => chunk,
+                };
                 return Some((Ok::<_, Infallible>(chunk), listener));
             }
         });
@@ -160,15 +214,28 @@ impl AudioStream {
 }
 
 /// Handle a request for the audio stream.
-async fn serve_stream(State(audio): State<AudioStream>) -> impl IntoResponse {
-    tracing::info!(listeners = audio.listeners() + 1, "Listener connected");
-    (
-        [
-            (header::CONTENT_TYPE, "audio/wav"),
-            (header::CACHE_CONTROL, "no-cache, no-store"),
-        ],
-        audio.body(),
-    )
+async fn serve_stream(State(audio): State<AudioStream>, request: HeaderMap) -> Response {
+    let icy = request
+        .get(ICY_METADATA)
+        .is_some_and(|value| value.as_bytes().trim_ascii() == b"1");
+    tracing::info!(listeners = audio.listeners() + 1, icy, "Listener connected");
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
+    let station = audio.metadata.borrow().station.clone();
+    let station = station.as_deref().unwrap_or(DEFAULT_STATION);
+    if let Ok(name) = HeaderValue::from_bytes(station.as_bytes()) {
+        headers.insert(ICY_NAME, name);
+    }
+    let encoder = icy.then(|| {
+        headers.insert(ICY_METAINT, HeaderValue::from(icy::METADATA_INTERVAL));
+        icy::Encoder::new(icy::METADATA_INTERVAL)
+    });
+    (headers, audio.body(encoder)).into_response()
 }
 
 /// Build the HTTP router.
@@ -277,6 +344,55 @@ mod tests {
         assert!(text.contains("content-type: audio/wav"));
         let header = wav::header(FORMAT);
         assert!(received.windows(header.len()).any(|w| w == header));
+    }
+
+    #[tokio::test]
+    async fn icy_metadata_is_sent_on_request() {
+        let (audio, addr) = start().await;
+        audio.set_metadata(Metadata {
+            station: Some("Spotify".into()),
+            title: "Artist - Song".into(),
+        });
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(b"GET /stream.wav HTTP/1.1\r\nHost: test\r\nIcy-MetaData: 1\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while audio.listeners() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("listener should connect");
+
+        // Enough audio for the first metadata block.
+        let samples = vec![0.0; icy::METADATA_INTERVAL / 2];
+        audio.push(FORMAT, &samples);
+        let received = read_until(&mut conn, b"StreamTitle='Artist - Song';").await;
+        let text = String::from_utf8_lossy(&received);
+        assert!(
+            text.contains(&format!("icy-metaint: {}", icy::METADATA_INTERVAL)),
+            "{text}"
+        );
+        assert!(text.contains("icy-name: Spotify"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn icy_metadata_is_not_sent_unasked() {
+        let (audio, addr) = start().await;
+        audio.set_metadata(Metadata {
+            station: None,
+            title: "Artist - Song".into(),
+        });
+        let mut conn = connect(&audio, addr).await;
+        let samples = vec![0.0; icy::METADATA_INTERVAL / 2];
+        audio.push(FORMAT, &samples);
+        audio.push(FORMAT, &[0.5, -0.5]);
+        let received = read_until(&mut conn, &wav::encode_samples(&[0.5, -0.5])).await;
+        let text = String::from_utf8_lossy(&received);
+        assert!(!text.contains("icy-metaint"), "{text}");
+        assert!(!text.contains("StreamTitle"), "{text}");
+        assert!(text.contains("icy-name: Snapcast"), "{text}");
     }
 
     #[tokio::test]

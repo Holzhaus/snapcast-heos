@@ -100,6 +100,8 @@ creates for other services in the namespace, such as `SNAPSERVER_PORT` for a ser
 | --- | --- | --- | --- |
 | `SH_SNAPSERVER_HOST` | `--snapserver-host` | *(required)* | Hostname or IP address of the Snapcast server. |
 | `SH_SNAPSERVER_PORT` | `--snapserver-port` | `1704` | Stream port of the Snapcast server. |
+| `SH_SNAPSERVER_CONTROL_PORT` | `--snapserver-control-port` | `1705` | Port of the Snapcast server's JSON-RPC control interface, used for track metadata. |
+| `SH_DISABLE_METADATA` | `--disable-metadata` | `false` | Do not read track metadata from the Snapcast server. |
 | `SH_CLIENT_NAME` | `--client-name` | `snapcast-heos` | Client name shown in Snapcast. |
 | `SH_HOST_ID` | `--host-id` | MAC address | Unique client ID. Set it, because a container's MAC address changes when it is recreated, and Snapcast would then forget the client's group and volume. |
 | `SH_HEOS_HOST` | `--heos-host` | SSDP discovery | IP address of any HEOS device in the system. |
@@ -115,6 +117,21 @@ creates for other services in the namespace, such as `SNAPSERVER_PORT` for a ser
 > HEOS player to that volume when playback starts. Set `SH_SYNC_VOLUME_MAX` to a safe level, or
 > lower the client's volume in Snapcast first. With `SH_SYNC_VOLUME_MAX=40`, for example, 100% in
 > Snapcast sets the HEOS player to 40% and 50% sets it to 20%.
+
+## Track metadata
+
+The bridge reads the title and artist of the current track from the JSON-RPC control interface of
+the Snapcast server (TCP port `1705`) and sends them in the audio stream as ICY metadata, the way
+internet radio stations do. The name of the Snapcast stream is sent as the station name. Players
+only receive the metadata if they ask for it.
+
+To find its own client, the bridge looks for the client ID `SH_HOST_ID`, or for the client name
+`SH_CLIENT_NAME` if no host ID is set. If the control interface is unreachable, the bridge logs a
+warning and keeps playing without metadata.
+
+> [!NOTE]
+> It is not yet confirmed which HEOS players show ICY metadata in a WAV stream. Players that
+> don't support it show `Url Stream` instead of the title.
 
 ## Building
 
