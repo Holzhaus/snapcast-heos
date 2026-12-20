@@ -77,7 +77,16 @@ impl Player for HeosPlayer {
         self.device_ip
     }
 
+    /// Play the stream at `url`, replacing the queue of the player.
+    ///
+    /// HEOS devices append streams to the queue, so the stream would only start after the queued
+    /// tracks.
     async fn play_url(&mut self, url: &Url) -> anyhow::Result<()> {
+        let command = Command::new("player/clear_queue").param("pid", self.id);
+        self.connection
+            .send(&command)
+            .await
+            .context("Failed to clear queue")?;
         let command = Command::new("browse/play_stream")
             .param("pid", self.id)
             .url(url);
@@ -361,6 +370,7 @@ mod tests {
     async fn player_is_controlled_over_one_connection() {
         let (addr, device) = fake_device(&[
             r#"{"heos": {"command": "player/get_players", "result": "success", "message": ""}, "payload": [{"name": "Kitchen", "pid": 1}, {"name": "Living Room", "pid": -42}]}"#,
+            r#"{"heos": {"command": "player/clear_queue", "result": "success", "message": "pid=-42"}}"#,
             r#"{"heos": {"command": "browse/play_stream", "result": "success", "message": "pid=-42&url=x"}}"#,
             r#"{"heos": {"command": "player/set_volume", "result": "success", "message": "pid=-42&level=20"}}"#,
             r#"{"heos": {"command": "player/set_mute", "result": "success", "message": "pid=-42&state=on"}}"#,
@@ -380,6 +390,7 @@ mod tests {
             device.await.unwrap(),
             [
                 "heos://player/get_players",
+                "heos://player/clear_queue?pid=-42",
                 "heos://browse/play_stream?pid=-42&url=http://192.0.2.1:8080/stream.wav",
                 "heos://player/set_volume?pid=-42&level=20",
                 "heos://player/set_mute?pid=-42&state=on",
@@ -391,6 +402,7 @@ mod tests {
     async fn refused_stream_is_reported() {
         let (addr, _device) = fake_device(&[
             r#"{"heos": {"command": "player/get_players", "result": "success", "message": ""}, "payload": [{"name": "Kitchen", "pid": 1}]}"#,
+            r#"{"heos": {"command": "player/clear_queue", "result": "success", "message": "pid=1"}}"#,
             r#"{"heos": {"command": "browse/play_stream", "result": "fail", "message": "eid=2&text=ID Not Valid"}}"#,
         ])
         .await;
