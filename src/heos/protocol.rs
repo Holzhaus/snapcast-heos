@@ -25,6 +25,32 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use url::Url;
 
+/// The error a HEOS device answered a command with.
+#[derive(Debug)]
+pub struct CommandError {
+    /// Error ID, such as [`CommandError::NO_DATA`], if the device sent a valid one.
+    pub eid: Option<u32>,
+    /// Description of the error.
+    pub text: String,
+}
+
+impl CommandError {
+    /// Error ID for "Requested data not available".
+    pub const NO_DATA: u32 = 4;
+}
+
+impl Display for CommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HEOS device refused the command: {} (error ", self.text)?;
+        match self.eid {
+            Some(eid) => write!(f, "{eid})"),
+            None => f.write_str("?)"),
+        }
+    }
+}
+
+impl std::error::Error for CommandError {}
+
 /// A command of the HEOS CLI, such as `player/set_volume?pid=1&level=20`.
 #[derive(Debug, Clone)]
 pub struct Command {
@@ -188,13 +214,13 @@ impl Connection {
                         message
                             .iter()
                             .find(|(n, _)| n == name)
-                            .map_or("?", |(_, v)| v.as_str())
+                            .map(|(_, v)| v.as_str())
                     };
-                    bail!(
-                        "HEOS device refused the command: {} (error {})",
-                        field("text"),
-                        field("eid")
-                    );
+                    return Err(CommandError {
+                        eid: field("eid").and_then(|eid| eid.parse().ok()),
+                        text: field("text").unwrap_or("?").to_owned(),
+                    }
+                    .into());
                 }
             }
         }

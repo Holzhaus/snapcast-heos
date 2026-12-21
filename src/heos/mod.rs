@@ -26,7 +26,7 @@ use anyhow::{Context, bail};
 use serde_json::Value;
 use url::Url;
 
-use protocol::{Command, Connection, unescape};
+use protocol::{Command, CommandError, Connection, unescape};
 use upnp::Renderer;
 
 use crate::stream::Metadata;
@@ -116,11 +116,18 @@ impl HeosPlayer {
     /// Remove all tracks from the queue of the player.
     async fn clear_queue(&mut self) -> anyhow::Result<()> {
         let command = Command::new("player/clear_queue").param("pid", self.id);
-        self.connection
-            .send(&command)
-            .await
-            .context("Failed to clear queue")?;
-        Ok(())
+        match self.connection.send(&command).await {
+            Ok(_) => Ok(()),
+            // HEOS refuses to clear an empty queue. Streams played over UPnP never enter it.
+            Err(err)
+                if err
+                    .downcast_ref::<CommandError>()
+                    .is_some_and(|err| err.eid == Some(CommandError::NO_DATA)) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err.context("Failed to clear queue")),
+        }
     }
 }
 
@@ -536,6 +543,69 @@ mod tests {
         );
         let requests = upnp.await.unwrap();
         assert!(requests[1].contains("#Stop\""), "{}", requests[1]);
+    }
+
+    #[tokio::test]
+    async fn upnp_player_with_empty_queue_is_stopped() {
+        let (upnp_addr, _upnp) = upnp::tests::fake_server(vec![
+            upnp::tests::ok(upnp::tests::DESCRIPTION),
+            upnp::tests::ok("<s:Envelope/>"),
+        ])
+        .await;
+        let (addr, _device) = fake_device(&[
+            r#"{"heos": {"command": "player/get_players", "result": "success", "message": ""}, "payload": [{"name": "Kitchen", "pid": 1, "ip": "127.0.0.1"}]}"#,
+            r#"{"heos": {"command": "player/clear_queue", "result": "fail", "message": "eid=4&text=Requested data not available"}}"#,
+        ])
+        .await;
+        let connector = HeosConnector {
+            port: addr.port(),
+            upnp_port: Some(upnp_addr.port()),
+            ..HeosConnector::new(Some(addr.ip()), None)
+        };
+        let mut player = connector.connect().await.unwrap();
+        player.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_is_played_with_empty_queue() {
+        let (addr, device) = fake_device(&[
+            r#"{"heos": {"command": "player/get_players", "result": "success", "message": ""}, "payload": [{"name": "Kitchen", "pid": 1}]}"#,
+            r#"{"heos": {"command": "player/clear_queue", "result": "fail", "message": "eid=4&text=Requested data not available"}}"#,
+            r#"{"heos": {"command": "browse/play_stream", "result": "success", "message": "pid=1&url=x"}}"#,
+        ])
+        .await;
+        let connector = HeosConnector {
+            port: addr.port(),
+            ..HeosConnector::new(Some(addr.ip()), None)
+        };
+        let mut player = connector.connect().await.unwrap();
+        let url = Url::parse("http://192.0.2.1:8080/stream.wav").unwrap();
+        player.play(&url, &Metadata::default()).await.unwrap();
+        drop(player);
+        assert_eq!(
+            device.await.unwrap().last().unwrap(),
+            "heos://browse/play_stream?pid=1&url=http://192.0.2.1:8080/stream.wav"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_clear_queue_errors_are_reported() {
+        let (addr, _device) = fake_device(&[
+            r#"{"heos": {"command": "player/get_players", "result": "success", "message": ""}, "payload": [{"name": "Kitchen", "pid": 1}]}"#,
+            r#"{"heos": {"command": "player/set_play_state", "result": "success", "message": "pid=1&state=stop"}}"#,
+            r#"{"heos": {"command": "player/clear_queue", "result": "fail", "message": "eid=2&text=ID Not Valid"}}"#,
+        ])
+        .await;
+        let connector = HeosConnector {
+            port: addr.port(),
+            ..HeosConnector::new(Some(addr.ip()), None)
+        };
+        let mut player = connector.connect().await.unwrap();
+        let err = player.stop().await.unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "Failed to clear queue: HEOS device refused the command: ID Not Valid (error 2)"
+        );
     }
 
     #[tokio::test]
