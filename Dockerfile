@@ -2,7 +2,7 @@
 
 # The builder runs natively on the build machine and cross-compiles a static musl binary for the
 # target platform. No dependency compiles C code, so Rust's bundled linker is all that is needed.
-FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.100-slim-trixie@sha256:996ea1f6b13cbc7c6af06cca5e109a178aadc9717bfcd58ca64240f9bbc15e7c AS builder
+FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.100-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS builder
 
 ARG TARGETARCH
 WORKDIR /src
