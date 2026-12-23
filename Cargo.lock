@@ -838,9 +838,9 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "snapcast-client"
-version = "0.18.2"
+version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fcdc1ff1f113710e1815106acac8205868b3d00e1c25992c79c61521c6ec88b"
+checksum = "d6e8a7933b6d0c2abf9c2cce52ac62cca3a2c225e3afb1c4d15188784361919f"
 dependencies = [
  "anyhow",
  "hostname",
@@ -873,9 +873,9 @@ dependencies = [
 
 [[package]]
 name = "snapcast-proto"
-version = "0.18.2"
+version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e28421cb9640644b01a6336bcd009fdb6f1c7fee59bafe2450c3a684156bb8e7"
+checksum = "3b4655e43b6a6032e9284bdfa06c082b1ed6e5351f9188d6662f0b48d7dee6dd"
 dependencies = [
  "byteorder",
  "libc",
