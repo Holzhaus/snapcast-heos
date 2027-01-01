@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Jan Holthuis <jan.holthuis@rub.de>
+// Copyright (c) 2027 Jan Holthuis <jan.holthuis@rub.de>
 //
 // This program is free software: you can redistribute it and/or modify it under the terms of the
 // GNU General Public License as published by the Free Software Foundation, version 3.
